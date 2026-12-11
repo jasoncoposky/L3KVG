@@ -17,40 +17,63 @@ namespace l3kvg {
 
 namespace {
 
-void copy_batch_edge_array(const lite3cpp::Buffer& src, size_t src_arr_ofs, lite3cpp::Buffer& dst, size_t dst_arr_ofs);
+void copy_batch_edge_array(lite3cpp::BufferView src, size_t src_arr_ofs, lite3cpp::Buffer& dst, size_t dst_arr_ofs);
 
-void copy_batch_edge_props(const lite3cpp::Buffer& src, size_t src_obj_ofs, lite3cpp::Buffer& dst, size_t dst_obj_ofs) {
+void copy_batch_edge_props(lite3cpp::BufferView src, size_t src_obj_ofs, lite3cpp::Buffer& dst, size_t dst_obj_ofs) {
+    const uint8_t* base = src.data();
+    const size_t bound = src.size();
     for (auto it = src.begin(src_obj_ofs), end = src.end(src_obj_ofs); it != end; ++it) {
         lite3cpp::HashedKey hk(it->key);
+        const size_t pofs = it->value_offset + 1;
+        if (pofs > bound) continue;
+        const size_t rem = bound - pofs;
         switch (it->value_type) {
-            case lite3cpp::Type::Int64:
-                dst.set_i64(dst_obj_ofs, hk, src.get_i64(src_obj_ofs, hk));
+            case lite3cpp::Type::Int64: {
+                if (rem < sizeof(int64_t)) break;
+                int64_t v = 0;
+                std::memcpy(&v, base + pofs, sizeof(v));
+                dst.set_i64(dst_obj_ofs, hk, v);
                 break;
-            case lite3cpp::Type::Float64:
-                dst.set_f64(dst_obj_ofs, hk, src.get_f64(src_obj_ofs, hk));
+            }
+            case lite3cpp::Type::Float64: {
+                if (rem < sizeof(double)) break;
+                double v = 0.0;
+                std::memcpy(&v, base + pofs, sizeof(v));
+                dst.set_f64(dst_obj_ofs, hk, v);
                 break;
-            case lite3cpp::Type::String:
-                dst.set_str(dst_obj_ofs, hk, src.get_str(src_obj_ofs, hk));
+            }
+            case lite3cpp::Type::String: {
+                if (rem < sizeof(uint32_t)) break;
+                uint32_t sz = 0;
+                std::memcpy(&sz, base + pofs, sizeof(sz));
+                if (sz > rem - sizeof(uint32_t)) break;
+                dst.set_str(dst_obj_ofs, hk, std::string_view(reinterpret_cast<const char*>(base + pofs + 4), sz));
                 break;
+            }
             case lite3cpp::Type::Bool:
-                dst.set_bool(dst_obj_ofs, hk, src.get_bool(src_obj_ofs, hk));
+                if (rem >= 1) dst.set_bool(dst_obj_ofs, hk, base[pofs] != 0);
                 break;
             case lite3cpp::Type::Null:
                 dst.set_null(dst_obj_ofs, hk);
                 break;
-            case lite3cpp::Type::Bytes:
-                dst.set_bytes(dst_obj_ofs, hk, src.get_bytes(src_obj_ofs, hk));
+            case lite3cpp::Type::Bytes: {
+                if (rem < sizeof(uint32_t)) break;
+                uint32_t sz = 0;
+                std::memcpy(&sz, base + pofs, sizeof(sz));
+                if (sz > rem - sizeof(uint32_t)) break;
+                dst.set_bytes(dst_obj_ofs, hk, std::span<const std::byte>(reinterpret_cast<const std::byte*>(base + pofs + 4), sz));
                 break;
+            }
             case lite3cpp::Type::Object: {
-                size_t child_src = src.get_obj(src_obj_ofs, hk);
+                if (rem < lite3cpp::config::node_size) break;
                 size_t child_dst = dst.set_obj(dst_obj_ofs, hk);
-                copy_batch_edge_props(src, child_src, dst, child_dst);
+                copy_batch_edge_props(src, pofs, dst, child_dst);
                 break;
             }
             case lite3cpp::Type::Array: {
-                size_t child_src = src.get_arr(src_obj_ofs, hk);
+                if (rem < lite3cpp::config::node_size) break;
                 size_t child_dst = dst.set_arr(dst_obj_ofs, hk);
-                copy_batch_edge_array(src, child_src, dst, child_dst);
+                copy_batch_edge_array(src, pofs, dst, child_dst);
                 break;
             }
             default:
@@ -59,38 +82,60 @@ void copy_batch_edge_props(const lite3cpp::Buffer& src, size_t src_obj_ofs, lite
     }
 }
 
-void copy_batch_edge_array(const lite3cpp::Buffer& src, size_t src_arr_ofs, lite3cpp::Buffer& dst, size_t dst_arr_ofs) {
-    lite3cpp::NodeView node(reinterpret_cast<const lite3cpp::PackedNodeLayout*>(src.data() + src_arr_ofs));
-    for (uint32_t i = 0; i < node.size(); ++i) {
-        switch (src.arr_get_type(src_arr_ofs, i)) {
-            case lite3cpp::Type::Int64:
-                dst.arr_append_i64(dst_arr_ofs, src.arr_get_i64(src_arr_ofs, i));
+void copy_batch_edge_array(lite3cpp::BufferView src, size_t src_arr_ofs, lite3cpp::Buffer& dst, size_t dst_arr_ofs) {
+    const uint8_t* base = src.data();
+    const size_t bound = src.size();
+    for (auto it = src.begin(src_arr_ofs), end = src.end(src_arr_ofs); it != end; ++it) {
+        const size_t pofs = it->value_offset + 1;
+        if (pofs > bound) continue;
+        const size_t rem = bound - pofs;
+        switch (it->value_type) {
+            case lite3cpp::Type::Int64: {
+                if (rem < sizeof(int64_t)) break;
+                int64_t v = 0;
+                std::memcpy(&v, base + pofs, sizeof(v));
+                dst.arr_append_i64(dst_arr_ofs, v);
                 break;
-            case lite3cpp::Type::Float64:
-                dst.arr_append_f64(dst_arr_ofs, src.arr_get_f64(src_arr_ofs, i));
+            }
+            case lite3cpp::Type::Float64: {
+                if (rem < sizeof(double)) break;
+                double v = 0.0;
+                std::memcpy(&v, base + pofs, sizeof(v));
+                dst.arr_append_f64(dst_arr_ofs, v);
                 break;
-            case lite3cpp::Type::String:
-                dst.arr_append_str(dst_arr_ofs, src.arr_get_str(src_arr_ofs, i));
+            }
+            case lite3cpp::Type::String: {
+                if (rem < sizeof(uint32_t)) break;
+                uint32_t sz = 0;
+                std::memcpy(&sz, base + pofs, sizeof(sz));
+                if (sz > rem - sizeof(uint32_t)) break;
+                dst.arr_append_str(dst_arr_ofs, std::string_view(reinterpret_cast<const char*>(base + pofs + 4), sz));
                 break;
+            }
             case lite3cpp::Type::Bool:
-                dst.arr_append_bool(dst_arr_ofs, src.arr_get_bool(src_arr_ofs, i));
+                if (rem >= 1) dst.arr_append_bool(dst_arr_ofs, base[pofs] != 0);
                 break;
             case lite3cpp::Type::Null:
                 dst.arr_append_null(dst_arr_ofs);
                 break;
-            case lite3cpp::Type::Bytes:
-                dst.arr_append_bytes(dst_arr_ofs, src.arr_get_bytes(src_arr_ofs, i));
+            case lite3cpp::Type::Bytes: {
+                if (rem < sizeof(uint32_t)) break;
+                uint32_t sz = 0;
+                std::memcpy(&sz, base + pofs, sizeof(sz));
+                if (sz > rem - sizeof(uint32_t)) break;
+                dst.arr_append_bytes(dst_arr_ofs, std::span<const std::byte>(reinterpret_cast<const std::byte*>(base + pofs + 4), sz));
                 break;
+            }
             case lite3cpp::Type::Object: {
-                size_t child_src = src.arr_get_obj(src_arr_ofs, i);
+                if (rem < lite3cpp::config::node_size) break;
                 size_t child_dst = dst.arr_append_obj(dst_arr_ofs);
-                copy_batch_edge_props(src, child_src, dst, child_dst);
+                copy_batch_edge_props(src, pofs, dst, child_dst);
                 break;
             }
             case lite3cpp::Type::Array: {
-                size_t child_src = src.arr_get_arr(src_arr_ofs, i);
+                if (rem < lite3cpp::config::node_size) break;
                 size_t child_dst = dst.arr_append_arr(dst_arr_ofs);
-                copy_batch_edge_array(src, child_src, dst, child_dst);
+                copy_batch_edge_array(src, pofs, dst, child_dst);
                 break;
             }
             default:
@@ -567,26 +612,28 @@ void Engine::replicate_key(const std::string& key, std::string payload, uint16_t
         // Conflict Resolution: Last-Writer-Wins using HLC
         std::string binary_payload;
         try {
-            lite3cpp::Buffer in_buf;
+            lite3cpp::Buffer owned_in_buf;
+            lite3cpp::BufferView in_view;
             bool is_binary = false;
             const uint8_t* in_ptr = reinterpret_cast<const uint8_t*>(payload.data());
             if (payload.size() >= sizeof(lite3cpp::PackedNodeLayout) && (in_ptr[0] == 0x06 || in_ptr[0] == 0x07)) {
-                in_buf = lite3cpp::Buffer::from_view(in_ptr, payload.size());
+                in_view = lite3cpp::BufferView(in_ptr, payload.size());
                 is_binary = true;
                 binary_payload = payload;
             }
             if (!is_binary) {
                 try {
-                    in_buf = lite3cpp::lite3_json::from_json_string(payload);
-                    binary_payload = std::string(reinterpret_cast<const char*>(in_buf.data()), in_buf.size());
+                    owned_in_buf = lite3cpp::lite3_json::from_json_string(payload);
+                    in_view = owned_in_buf.view();
+                    binary_payload = std::string(reinterpret_cast<const char*>(in_view.data()), in_view.size());
                 } catch (...) {
                     binary_payload = payload;
                 }
             }
 
-            HLCTimestamp remote_ts = HLCTimestamp::read_from_buffer(in_buf, 0, "_hlc");
+            HLCTimestamp remote_ts = HLCTimestamp::read_from_buffer(in_view, 0, "_hlc");
             if (remote_ts.wall_time == 0) {
-                remote_ts = HLCTimestamp::read_from_buffer(in_buf, 0, "ts");
+                remote_ts = HLCTimestamp::read_from_buffer(in_view, 0, "ts");
             }
             if (remote_ts.wall_time > 0) {
                 hlc_.update(remote_ts);
@@ -594,7 +641,7 @@ void Engine::replicate_key(const std::string& key, std::string payload, uint16_t
                 auto local_blob = store_->get_blob(key);
                 if (local_blob && local_blob->view().size() >= sizeof(lite3cpp::PackedNodeLayout)) {
                     auto lv = local_blob->view();
-                    auto local_data = lite3cpp::Buffer::from_view(lv.data(), lv.size());
+                    lite3cpp::BufferView local_data(lv.data(), lv.size());
                     HLCTimestamp local_ts = HLCTimestamp::read_from_buffer(local_data, 0, "_hlc");
                     if (local_ts.wall_time == 0) {
                         local_ts = HLCTimestamp::read_from_buffer(local_data, 0, "ts");
@@ -888,11 +935,16 @@ lite3cpp::Buffer build_edge_props_buffer(std::string_view value, bool has_props)
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(value.data());
     const bool is_packed = value.size() >= sizeof(lite3cpp::PackedNodeLayout) && (ptr[0] == 0x06 || ptr[0] == 0x07);
     try {
-        lite3cpp::Buffer props_buf = is_packed
-            ? lite3cpp::Buffer::from_view(ptr, value.size())
-            : lite3cpp::lite3_json::from_json_string(value);
+        lite3cpp::Buffer owned_props;
+        lite3cpp::BufferView props_view;
+        if (is_packed) {
+            props_view = lite3cpp::BufferView(ptr, value.size());
+        } else {
+            owned_props = lite3cpp::lite3_json::from_json_string(value);
+            props_view = owned_props.view();
+        }
         size_t props_ofs = ebuf.set_obj(0, "props"_hk);
-        copy_batch_edge_props(props_buf, 0, ebuf, props_ofs);
+        copy_batch_edge_props(props_view, 0, ebuf, props_ofs);
     } catch (...) {
         ebuf.set_str(0, "props"_hk, value);
     }
@@ -1048,10 +1100,11 @@ std::vector<AdjacencyStore::IncidentEdgeRecord> apply_staged_edge_ops(
 bool Engine::apply_batch(const lite3cpp::Buffer& buffer, uint32_t principal_id) {
     using namespace lite3cpp::literals;
     if (buffer.size() < sizeof(lite3cpp::PackedNodeLayout)) return true;
-    auto arr_ofs_opt = buffer.try_get_arr(0, "m"_hk);
+    const lite3cpp::BufferView bv = buffer.view();
+    auto arr_ofs_opt = bv.try_get_arr(0, "m"_hk);
     if (!arr_ofs_opt) return true;
     const size_t arr_ofs = *arr_ofs_opt;
-    const size_t count = MutationBatch::item_count(buffer);
+    const size_t count = bv.arr_size(arr_ofs);
     if (count == 0) return true;
 
     try {
@@ -1059,7 +1112,7 @@ bool Engine::apply_batch(const lite3cpp::Buffer& buffer, uint32_t principal_id) 
         items.reserve(count);
         uint64_t node_stripe_mask = 0;
 
-        for (auto it = buffer.begin(arr_ofs), end = buffer.end(arr_ofs); it != end; ++it) {
+        for (auto it = bv.begin(arr_ofs), end = bv.end(arr_ofs); it != end; ++it) {
             if (it->value_type != lite3cpp::Type::Object) continue;
             const size_t item_ofs = it->value_offset + 1;
             if (item_ofs + sizeof(lite3cpp::PackedNodeLayout) > buffer.size()) continue;

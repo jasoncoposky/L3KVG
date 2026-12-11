@@ -117,41 +117,73 @@ size_t MutationBatch::item_count(const lite3cpp::Buffer& buf) {
 
 MutationItem MutationBatch::read_item_at_offset(const lite3cpp::Buffer& buf, size_t ofs) noexcept {
     MutationItem item;
-    if (auto op = buf.try_get_i64(ofs, "op"_hk)) {
+    const lite3cpp::BufferView bv = buf.view();
+    if (auto op = bv.try_get_i64(ofs, "op"_hk)) {
         item.op = static_cast<MutationOp>(*op);
     }
-    if (auto k = buf.try_get_str(ofs, "k"_hk)) {
-        item.key = *k;
-    }
-    if (auto v = buf.try_get_str(ofs, "v"_hk)) {
-        item.value = *v;
-    }
-    if (auto s = buf.try_get_i64(ofs, "s"_hk)) {
-        item.src = static_cast<uint64_t>(*s);
-    } else if (auto s_legacy = buf.try_get_i64(ofs, "src"_hk)) {
-        item.src = static_cast<uint64_t>(*s_legacy);
-    }
-    if (auto d = buf.try_get_i64(ofs, "d"_hk)) {
-        item.dst = static_cast<uint64_t>(*d);
-    } else if (auto d_legacy = buf.try_get_i64(ofs, "dst"_hk)) {
-        item.dst = static_cast<uint64_t>(*d_legacy);
-    }
-    if (auto l = buf.try_get_str(ofs, "l"_hk)) {
-        item.label = *l;
-    } else if (auto l_legacy = buf.try_get_str(ofs, "lbl"_hk)) {
-        item.label = *l_legacy;
-    }
-    if (auto w = buf.try_get_f64(ofs, "w"_hk)) {
-        item.weight = *w;
-    }
-    if (auto inc = buf.try_get_i64(ofs, "i"_hk)) {
-        item.int_delta = *inc;
-    }
-    if (auto eh = buf.try_get_i64(ofs, "eh"_hk)) {
-        item.expected_hash = static_cast<uint64_t>(*eh);
-    }
-    if (auto ttl = buf.try_get_i64(ofs, "ttl"_hk)) {
-        item.ttl_ms = *ttl;
+    auto read_src = [&]() noexcept {
+        if (auto s = bv.try_get_i64(ofs, "s"_hk)) {
+            item.src = static_cast<uint64_t>(*s);
+        } else if (auto s_legacy = bv.try_get_i64(ofs, "src"_hk)) {
+            item.src = static_cast<uint64_t>(*s_legacy);
+        }
+    };
+    auto read_dst = [&]() noexcept {
+        if (auto d = bv.try_get_i64(ofs, "d"_hk)) {
+            item.dst = static_cast<uint64_t>(*d);
+        } else if (auto d_legacy = bv.try_get_i64(ofs, "dst"_hk)) {
+            item.dst = static_cast<uint64_t>(*d_legacy);
+        }
+    };
+    auto read_label = [&]() noexcept {
+        if (auto l = bv.try_get_str(ofs, "l"_hk)) {
+            item.label = *l;
+        } else if (auto l_legacy = bv.try_get_str(ofs, "lbl"_hk)) {
+            item.label = *l_legacy;
+        }
+    };
+
+    switch (item.op) {
+        case MutationOp::PutRaw:
+            if (auto k = bv.try_get_str(ofs, "k"_hk)) item.key = *k;
+            if (auto v = bv.try_get_str(ofs, "v"_hk)) item.value = *v;
+            break;
+        case MutationOp::CasRaw:
+            if (auto k = bv.try_get_str(ofs, "k"_hk)) item.key = *k;
+            if (auto v = bv.try_get_str(ofs, "v"_hk)) item.value = *v;
+            if (auto eh = bv.try_get_i64(ofs, "eh"_hk)) item.expected_hash = static_cast<uint64_t>(*eh);
+            if (auto ttl = bv.try_get_i64(ofs, "ttl"_hk)) item.ttl_ms = *ttl;
+            break;
+        case MutationOp::PutNode:
+            read_src();
+            if (auto v = bv.try_get_str(ofs, "v"_hk)) item.value = *v;
+            break;
+        case MutationOp::AddEdge:
+            read_src();
+            read_dst();
+            read_label();
+            if (auto w = bv.try_get_f64(ofs, "w"_hk)) item.weight = *w;
+            if (auto v = bv.try_get_str(ofs, "v"_hk)) item.value = *v;
+            break;
+        case MutationOp::IncNodeInt:
+            read_src();
+            if (auto k = bv.try_get_str(ofs, "k"_hk)) item.key = *k;
+            if (auto inc = bv.try_get_i64(ofs, "i"_hk)) item.int_delta = *inc;
+            break;
+        case MutationOp::DelRaw:
+            if (auto k = bv.try_get_str(ofs, "k"_hk)) item.key = *k;
+            break;
+        case MutationOp::DelNode:
+            read_src();
+            break;
+        case MutationOp::DelEdge:
+            read_src();
+            read_dst();
+            read_label();
+            if (auto w = bv.try_get_f64(ofs, "w"_hk)) item.weight = *w;
+            break;
+        default:
+            break;
     }
     return item;
 }

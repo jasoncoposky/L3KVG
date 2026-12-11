@@ -33,7 +33,7 @@ struct HLCTimestamp {
         buf.set_i64(hlc_ofs, "node_id"_hk, static_cast<int64_t>(node_id));
     }
 
-    static HLCTimestamp read_from_buffer(const lite3cpp::Buffer& buf, size_t parent_ofs = 0, std::string_view key = "_hlc") noexcept {
+    static HLCTimestamp read_from_buffer(lite3cpp::BufferView buf, size_t parent_ofs = 0, std::string_view key = "_hlc") noexcept {
         using namespace lite3cpp::literals;
         HLCTimestamp ts;
         if (buf.size() < sizeof(lite3cpp::PackedNodeLayout)) {
@@ -68,6 +68,10 @@ struct HLCTimestamp {
             ts.node_id = static_cast<uint32_t>(*nf);
         }
         return ts;
+    }
+
+    static HLCTimestamp read_from_buffer(const lite3cpp::Buffer& buf, size_t parent_ofs = 0, std::string_view key = "_hlc") noexcept {
+        return read_from_buffer(buf.view(), parent_ofs, key);
     }
 
     static HLCTimestamp extract_from_lite3(const lite3cpp::Buffer& buf) noexcept {

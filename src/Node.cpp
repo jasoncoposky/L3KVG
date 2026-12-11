@@ -21,7 +21,7 @@ namespace l3kvg {
 
 namespace {
 
-Node::AttrValue extract_attr_at(const lite3cpp::Buffer& buf, size_t ofs, lite3cpp::HashedKey hk) noexcept {
+Node::AttrValue extract_attr_at(lite3cpp::BufferView buf, size_t ofs, lite3cpp::HashedKey hk) noexcept {
     auto t = buf.get_type_noexcept(ofs, hk);
     switch (t) {
         case lite3cpp::Type::String:
@@ -177,14 +177,15 @@ Node::AttrValue Node::try_get_attr(lite3cpp::HashedKey hk) {
     return std::monostate{};
   }
 
-  AttrValue v = extract_attr_at(*payload_, 0, hk);
+  const lite3cpp::BufferView pv = payload_->view();
+  AttrValue v = extract_attr_at(pv, 0, hk);
   if (!std::holds_alternative<std::monostate>(v)) {
     return v;
   }
 
-  if (auto bin = payload_->try_get_bytes(0, "_binary"_hk);
+  if (auto bin = pv.try_get_bytes(0, "_binary"_hk);
       bin && bin->size() >= sizeof(lite3cpp::PackedNodeLayout)) {
-    lite3cpp::Buffer nested = lite3cpp::Buffer::from_view(*bin);
+    const lite3cpp::BufferView nested(*bin);
     v = extract_attr_at(nested, 0, hk);
     if (!std::holds_alternative<std::monostate>(v)) {
       return v;
@@ -197,8 +198,8 @@ Node::AttrValue Node::try_get_attr(lite3cpp::HashedKey hk) {
     }
   }
 
-  if (auto p_ofs = payload_->try_get_obj(0, "properties"_hk)) {
-    v = extract_attr_at(*payload_, *p_ofs, hk);
+  if (auto p_ofs = pv.try_get_obj(0, "properties"_hk)) {
+    v = extract_attr_at(pv, *p_ofs, hk);
     if (!std::holds_alternative<std::monostate>(v)) {
       return v;
     }

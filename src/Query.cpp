@@ -622,7 +622,8 @@ void parse_filter_nodes(const lite3cpp::Buffer& buf, size_t filters_arr_ofs, Que
     using namespace lite3cpp::literals;
     if (depth > 32) return;
     if (filters_arr_ofs + sizeof(lite3cpp::PackedNodeLayout) > buf.size()) return;
-    for (auto it = buf.begin(filters_arr_ofs), end = buf.end(filters_arr_ofs); it != end; ++it) {
+    const lite3cpp::BufferView bv = buf.view();
+    for (auto it = bv.begin(filters_arr_ofs), end = bv.end(filters_arr_ofs); it != end; ++it) {
         if (it->value_type != lite3cpp::Type::Object) continue;
         const size_t item_ofs = it->value_offset + 1;
         if (item_ofs + sizeof(lite3cpp::PackedNodeLayout) > buf.size()) continue;
