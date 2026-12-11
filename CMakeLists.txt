@@ -14,6 +14,9 @@ option(L3KVG_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 
 # Include L3KV, which transitively includes lite3-cpp and now ZeroMQ via FetchContent
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../L3KV ${CMAKE_CURRENT_BINARY_DIR}/L3KV)
+if(NOT TARGET l3std)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-stl ${CMAKE_CURRENT_BINARY_DIR}/lite3-stl)
+endif()
 
 add_library(l3kvg_engine STATIC
     src/Engine.cpp
@@ -72,6 +75,7 @@ endif()
 target_link_libraries(l3kvg_engine PUBLIC
     l3kv_engine
     lite3-cpp
+    l3std
     libzmq
     cppzmq
     

@@ -1,4 +1,5 @@
 #include "L3KVG/Query.hpp"
+#include <l3std/record.hpp>
 #include "L3KVG/Engine.hpp"
 #include "L3KVG/Node.hpp"
 #include "L3KVG/Edge.hpp"
@@ -1709,40 +1710,39 @@ Query &Query::resume(const std::vector<uint64_t>& starting_nodes, const lite3cpp
     starting_nodes_ = starting_nodes;
     is_federated_branch_ = true;
 
-    if (query_buf.size() < sizeof(lite3cpp::PackedNodeLayout)) return *this;
-    lite3cpp::NodeView root_node(reinterpret_cast<const lite3cpp::PackedNodeLayout*>(query_buf.data()));
-    if (root_node.type() != lite3cpp::Type::Object) return *this;
+    const lite3cpp::BufferView bv = query_buf.view();
+    const l3std::record_view root = l3std::record_view::from_node(bv, 0);
+    if (!root.valid()) return *this;
 
-    if (auto ra = query_buf.try_get_str(0, "root_alias"_hk)) {
+    if (auto ra = root.try_get(l3std::field<"root_alias", std::string_view>{})) {
         root_alias_.assign(ra->data(), ra->size());
         initial_match_ = {root_alias_};
     }
-    if (auto pid = query_buf.try_get_i64(0, "principal_id"_hk)) {
-        principal_id_ = static_cast<uint32_t>(*pid);
+    if (auto pid = root.try_get(l3std::field<"principal_id", uint32_t>{})) {
+        principal_id_ = *pid;
     }
-    if (auto sip = query_buf.try_get_str(0, "start_index_prefix"_hk)) {
+    if (auto sip = root.try_get(l3std::field<"start_index_prefix", std::string_view>{})) {
         start_index_prefix_.assign(sip->data(), sip->size());
     }
-    if (auto fr = query_buf.try_get_bool(0, "flat_rows"_hk)) {
+    if (auto fr = root.try_get(l3std::field<"flat_rows", bool>{})) {
         flat_rows_ = *fr;
     }
 
-    if (auto steps_ofs_opt = query_buf.try_get_arr(0, "steps"_hk)) {
-        const size_t steps_ofs = *steps_ofs_opt;
-        for (auto it = query_buf.begin(steps_ofs), end = query_buf.end(steps_ofs); it != end; ++it) {
+    if (auto steps_ofs_opt = bv.try_get_arr(0, "steps"_hk)) {
+        for (auto it = bv.begin(*steps_ofs_opt), end = bv.end(*steps_ofs_opt); it != end; ++it) {
             if (it->value_type != lite3cpp::Type::Object) continue;
-            const size_t s_ofs = it->value_offset + 1;
-            if (s_ofs + sizeof(lite3cpp::PackedNodeLayout) > query_buf.size()) continue;
+            const auto step = l3std::record_view::from_node(bv, it->value_offset + 1);
+            if (!step.valid()) continue;
 
-            std::string_view type = query_buf.try_get_str(s_ofs, "type"_hk).value_or("");
-            std::string src(query_buf.try_get_str(s_ofs, "source_alias"_hk).value_or(""));
-            std::string label(query_buf.try_get_str(s_ofs, "label"_hk).value_or(""));
-            std::string target(query_buf.try_get_str(s_ofs, "target_alias"_hk).value_or(""));
+            const std::string_view type = step.get_or(l3std::field<"type", std::string_view>{}, "");
+            std::string src(step.get_or(l3std::field<"source_alias", std::string_view>{}, ""));
+            std::string label(step.get_or(l3std::field<"label", std::string_view>{}, ""));
+            std::string target(step.get_or(l3std::field<"target_alias", std::string_view>{}, ""));
             if (type == "out") {
                 double min_w = 0.0;
-                if (auto mw = query_buf.try_get_f64(s_ofs, "min_weight"_hk)) {
+                if (auto mw = step.try_get(l3std::field<"min_weight", double>{})) {
                     min_w = *mw;
-                } else if (auto mwi = query_buf.try_get_i64(s_ofs, "min_weight"_hk)) {
+                } else if (auto mwi = step.try_get(l3std::field<"min_weight", int64_t>{})) {
                     min_w = static_cast<double>(*mwi);
                 }
                 steps_.push_back(OutStep{std::move(label), min_w, std::move(target), std::move(src)});
@@ -1752,73 +1752,62 @@ Query &Query::resume(const std::vector<uint64_t>& starting_nodes, const lite3cpp
         }
     }
 
-    if (auto projs_ofs_opt = query_buf.try_get_arr(0, "projections"_hk)) {
-        const size_t projs_ofs = *projs_ofs_opt;
-        for (auto it = query_buf.begin(projs_ofs), end = query_buf.end(projs_ofs); it != end; ++it) {
+    if (auto projs_ofs_opt = bv.try_get_arr(0, "projections"_hk)) {
+        for (auto it = bv.begin(*projs_ofs_opt), end = bv.end(*projs_ofs_opt); it != end; ++it) {
             if (it->value_type != lite3cpp::Type::Object) continue;
-            const size_t p_ofs = it->value_offset + 1;
-            if (p_ofs + sizeof(lite3cpp::PackedNodeLayout) > query_buf.size()) continue;
+            const auto proj = l3std::record_view::from_node(bv, it->value_offset + 1);
+            if (!proj.valid()) continue;
 
-            std::string alias(query_buf.try_get_str(p_ofs, "alias"_hk).value_or(""));
-            std::string prop(query_buf.try_get_str(p_ofs, "property"_hk).value_or(""));
-            int agg = static_cast<int>(query_buf.try_get_i64(p_ofs, "agg"_hk).value_or(0));
-            bool dist = query_buf.try_get_bool(p_ofs, "distinct"_hk).value_or(false);
+            std::string alias(proj.get_or(l3std::field<"alias", std::string_view>{}, ""));
+            std::string prop(proj.get_or(l3std::field<"property", std::string_view>{}, ""));
+            const int agg = proj.get_or(l3std::field<"agg", int32_t>{}, 0);
+            const bool dist = proj.get_or(l3std::field<"distinct", bool>{}, false);
             projections_.push_back(ReturnStep{std::move(alias), std::move(prop), static_cast<AggOp>(agg), dist});
         }
     }
 
-    if (auto groups_ofs_opt = query_buf.try_get_arr(0, "groups"_hk)) {
-        const size_t groups_ofs = *groups_ofs_opt;
-        for (auto it = query_buf.begin(groups_ofs), end = query_buf.end(groups_ofs); it != end; ++it) {
+    if (auto groups_ofs_opt = bv.try_get_arr(0, "groups"_hk)) {
+        for (auto it = bv.begin(*groups_ofs_opt), end = bv.end(*groups_ofs_opt); it != end; ++it) {
             if (it->value_type != lite3cpp::Type::Object) continue;
-            const size_t g_ofs = it->value_offset + 1;
-            if (g_ofs + sizeof(lite3cpp::PackedNodeLayout) > query_buf.size()) continue;
+            const auto grp = l3std::record_view::from_node(bv, it->value_offset + 1);
+            if (!grp.valid()) continue;
 
-            std::string alias(query_buf.try_get_str(g_ofs, "alias"_hk).value_or(""));
-            std::string prop(query_buf.try_get_str(g_ofs, "property"_hk).value_or(""));
-            std::string func_name(query_buf.try_get_str(g_ofs, "func_name"_hk).value_or(""));
+            std::string alias(grp.get_or(l3std::field<"alias", std::string_view>{}, ""));
+            std::string prop(grp.get_or(l3std::field<"property", std::string_view>{}, ""));
+            std::string func_name(grp.get_or(l3std::field<"func_name", std::string_view>{}, ""));
             std::vector<std::string> func_args;
-            if (auto fa_ofs_opt = query_buf.try_get_arr(g_ofs, "func_args"_hk)) {
-                const size_t fa_ofs = *fa_ofs_opt;
-                for (auto fit = query_buf.begin(fa_ofs), fend = query_buf.end(fa_ofs); fit != fend; ++fit) {
-                    if (fit->value_type == lite3cpp::Type::String && fit->value_offset + 5 <= query_buf.size()) {
-                        uint32_t sz = 0;
-                        std::memcpy(&sz, query_buf.data() + fit->value_offset + 1, 4);
-                        if (fit->value_offset + 5 + sz <= query_buf.size()) {
-                            func_args.emplace_back(
-                                reinterpret_cast<const char*>(query_buf.data() + fit->value_offset + 5), sz);
-                        }
-                    }
-                }
+            auto fa_view = grp.get(l3std::vec_field<"func_args", std::string>{});
+            func_args.reserve(fa_view.size());
+            for (std::string_view arg : fa_view) {
+                func_args.emplace_back(arg);
             }
             groups_.push_back(GroupStep{std::move(alias), std::move(prop), std::move(func_name), std::move(func_args)});
         }
     }
 
-    if (auto sorts_ofs_opt = query_buf.try_get_arr(0, "sorts"_hk)) {
-        const size_t sorts_ofs = *sorts_ofs_opt;
-        for (auto it = query_buf.begin(sorts_ofs), end = query_buf.end(sorts_ofs); it != end; ++it) {
+    if (auto sorts_ofs_opt = bv.try_get_arr(0, "sorts"_hk)) {
+        for (auto it = bv.begin(*sorts_ofs_opt), end = bv.end(*sorts_ofs_opt); it != end; ++it) {
             if (it->value_type != lite3cpp::Type::Object) continue;
-            const size_t s_ofs = it->value_offset + 1;
-            if (s_ofs + sizeof(lite3cpp::PackedNodeLayout) > query_buf.size()) continue;
+            const auto srt = l3std::record_view::from_node(bv, it->value_offset + 1);
+            if (!srt.valid()) continue;
 
-            std::string alias(query_buf.try_get_str(s_ofs, "alias"_hk).value_or(""));
-            std::string prop(query_buf.try_get_str(s_ofs, "property"_hk).value_or(""));
-            bool asc = query_buf.try_get_bool(s_ofs, "ascending"_hk).value_or(true);
+            std::string alias(srt.get_or(l3std::field<"alias", std::string_view>{}, ""));
+            std::string prop(srt.get_or(l3std::field<"property", std::string_view>{}, ""));
+            const bool asc = srt.get_or(l3std::field<"ascending", bool>{}, true);
             sorts_.push_back(SortStep{std::move(alias), std::move(prop), asc});
         }
     }
 
-    if (auto lim = query_buf.try_get_i64(0, "limit"_hk)) {
+    if (auto lim = root.try_get(l3std::field<"limit", int64_t>{})) {
         limit_ = static_cast<size_t>(*lim);
     }
-    if (auto ofs = query_buf.try_get_i64(0, "offset"_hk)) {
+    if (auto ofs = root.try_get(l3std::field<"offset", int64_t>{})) {
         offset_ = static_cast<size_t>(*ofs);
     }
-    if (auto dist = query_buf.try_get_bool(0, "distinct"_hk)) {
+    if (auto dist = root.try_get(l3std::field<"distinct", bool>{})) {
         distinct_ = *dist;
     }
-    if (auto filters_ofs = query_buf.try_get_arr(0, "filters"_hk)) {
+    if (auto filters_ofs = bv.try_get_arr(0, "filters"_hk)) {
         parse_filter_nodes(query_buf, *filters_ofs, root_filters_);
     }
 
