@@ -78,6 +78,12 @@ public:
 
   uint64_t get_id() const { return id_; }
 
+  /// Zero-copy view of the underlying Lite3 payload buffer (loads on demand).
+  [[nodiscard]] lite3cpp::BufferView payload_view() {
+    ensure_loaded();
+    return payload_ ? payload_->view() : lite3cpp::BufferView{};
+  }
+
 private:
   Engine *engine_;
   uint64_t id_;

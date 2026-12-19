@@ -288,6 +288,53 @@ static void process_request(
         return;
     }
 
+    if (opcode == "T") {
+        // Atomic server-side Lite3 lens transformation: T <key> <lens_ast_binary_or_json>
+        if (data_idx + 2 > recv_msgs.size()) {
+            send_reply(sock, identity, "ERR", 3);
+            return;
+        }
+        try {
+            std::string_view key(static_cast<const char*>(recv_msgs[data_idx].data()),
+                                 recv_msgs[data_idx].size());
+            data_idx++;
+            const auto& lens_msg = recv_msgs[data_idx];
+            data_idx++;
+
+            if (!has_write_acl(engine, principal_id, key)) {
+                send_reply(sock, identity, "ERR_FORBIDDEN", 13);
+                return;
+            }
+
+            const uint8_t* lptr = static_cast<const uint8_t*>(lens_msg.data());
+            dendron::Result<std::shared_ptr<const dendron::CompiledLens>> compiled =
+                (lens_msg.size() >= sizeof(lite3cpp::PackedNodeLayout) &&
+                 (lptr[0] == 0x06 || lptr[0] == 0x07))
+                    ? dendron::CompiledLens::compile_lite3(
+                          lite3cpp::Buffer::from_view(lptr, lens_msg.size()))
+                    : dendron::CompiledLens::compile_json(
+                          std::string_view(reinterpret_cast<const char*>(lptr), lens_msg.size()));
+            if (!compiled.ok()) {
+                send_reply(sock, identity, "ERR_LENS", 8);
+                return;
+            }
+
+            lite3cpp::Buffer ctx_buf(128);
+            ctx_buf.init_object();
+            ctx_buf.set_i64(0, "principal_id"_hk, static_cast<int64_t>(principal_id));
+
+            lite3cpp::Buffer out_buf(512);
+            if (!engine->transform_blob(key, *compiled.value(), out_buf, principal_id, ctx_buf.view())) {
+                send_reply(sock, identity, "ERR_TRANSFORM", 13);
+                return;
+            }
+            send_reply(sock, identity, out_buf.data(), out_buf.size());
+        } catch (...) {
+            send_reply(sock, identity, "ERR", 3);
+        }
+        return;
+    }
+
     if (opcode == "R") {
         if (data_idx + 2 > recv_msgs.size()) {
             lite3cpp::Buffer empty_buf;

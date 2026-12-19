@@ -17,6 +17,10 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../L3KV ${CMAKE_CURRENT_BINARY_DIR}
 if(NOT TARGET l3std)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../lib/lite3-stl ${CMAKE_CURRENT_BINARY_DIR}/lite3-stl)
 endif()
+if(NOT TARGET dendron_lens_lite3)
+    set(DENDRON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../project_dendron" CACHE PATH "Path to project_dendron")
+    add_subdirectory(${DENDRON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/dendron EXCLUDE_FROM_ALL)
+endif()
 
 add_library(l3kvg_engine STATIC
     src/Engine.cpp
@@ -76,6 +80,7 @@ target_link_libraries(l3kvg_engine PUBLIC
     l3kv_engine
     lite3-cpp
     l3std
+    dendron_lens_lite3
     libzmq
     cppzmq
     
@@ -117,6 +122,10 @@ target_link_libraries(test_cypher PRIVATE l3kvg_engine gtest_main Threads::Threa
 
 add_executable(test_federation_resolver tests/test_federation_resolver.cpp)
 target_link_libraries(test_federation_resolver PRIVATE l3kvg_engine gtest_main Threads::Threads)
+
+add_executable(test_dendron_lens tests/test_dendron_lens.cpp)
+target_link_libraries(test_dendron_lens PRIVATE l3kvg_engine gtest_main Threads::Threads)
+add_test(NAME test_dendron_lens COMMAND test_dendron_lens)
 
 add_executable(test_remote_client tests/test_remote_client.cpp)
 target_link_libraries(test_remote_client PRIVATE l3kvg_engine gtest_main Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)

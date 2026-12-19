@@ -1299,4 +1299,49 @@ bool Engine::apply_batch(const lite3cpp::Buffer& buffer, uint32_t principal_id) 
     }
 }
 
+bool Engine::transform_blob(std::string_view key,
+                            const dendron::CompiledLens& lens,
+                            lite3cpp::Buffer& out,
+                            uint32_t principal_id,
+                            lite3cpp::BufferView lens_ctx) {
+    if (!store_ || key.empty()) {
+        out.clear();
+        return false;
+    }
+    const size_t stripe = std::hash<std::string_view>{}(key) & (node_rmw_locks_.size() - 1);
+    std::lock_guard<std::mutex> lock(node_rmw_locks_[stripe]);
+
+    auto blob = store_->get_blob(key, principal_id);
+    if (!blob) {
+        out.clear();
+        return false;
+    }
+    auto bv = blob->view();
+    if (bv.size() < sizeof(lite3cpp::PackedNodeLayout)) {
+        out.clear();
+        return false;
+    }
+
+    lite3cpp::BufferView in_view(bv.data(), bv.size());
+    auto res = lens.apply(in_view, out, lens_ctx);
+    if (!res.ok()) {
+        out.clear();
+        return false;
+    }
+
+    std::string key_str(key.data(), key.size());
+    std::string out_str(reinterpret_cast<const char*>(out.data()), out.size());
+    store_->put(key_str, std::move(out_str), principal_id);
+
+    if (key.starts_with("n:{") && key.back() == '}') {
+        uint64_t nid = 0;
+        const std::string_view hex = key.substr(3, key.size() - 4);
+        auto [ptr, ec] = std::from_chars(hex.data(), hex.data() + hex.size(), nid, 16);
+        if (ec == std::errc{} && ptr == hex.data() + hex.size()) {
+            invalidate_node_cache(nid);
+        }
+    }
+    return true;
+}
+
 } // namespace l3kvg

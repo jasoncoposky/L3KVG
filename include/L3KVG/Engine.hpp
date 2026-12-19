@@ -19,6 +19,7 @@
 #include "L3KVG/Settings.hpp"
 #include "L3KVG/HLC.hpp"
 #include "L3KVG/LabelRegistry.hpp"
+#include "dendron/lens_lite3.hpp"
 #include "L3KVG/AdjacencyStore.hpp"
 #include "L3KVG/BinaryEdgeWAL.hpp"
 #include "L3KVG/PropertyIndex.hpp"
@@ -124,6 +125,17 @@ public:
   [[nodiscard]] uint64_t get_cache_epoch() const noexcept { return cache_epoch_.load(std::memory_order_relaxed); }
   [[nodiscard]] bool has_legacy_kv_edges() const noexcept { return has_legacy_kv_edges_.load(std::memory_order_relaxed); }
   void mark_legacy_kv_edges() noexcept { has_legacy_kv_edges_.store(true, std::memory_order_relaxed); }
+
+  /// Atomically reads a stored Lite3 blob under a key-striped lock, applies a
+  /// pre-compiled `lite3.lens@1` transformation directly `BufferView -> Buffer`,
+  /// writes the transformed bytes back to `l3kv`, and invalidates the node cache
+  /// when `key` is a node key (`n:{hex}`).
+  /// Returns false without mutating storage if the key is absent or the lens fails.
+  [[nodiscard]] bool transform_blob(std::string_view key,
+                                    const dendron::CompiledLens& lens,
+                                    lite3cpp::Buffer& out,
+                                    uint32_t principal_id = INTERNAL_UID,
+                                    lite3cpp::BufferView lens_ctx = {});
 
 private:
   struct CacheShard {

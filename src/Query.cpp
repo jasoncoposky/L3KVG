@@ -1697,7 +1697,113 @@ lite3cpp::Buffer Query::execute_to_flat_buffer() {
     return serialize_flat_results(rows);
 }
 
+Query &Query::with_lens(std::shared_ptr<const dendron::CompiledLens> lens,
+                        std::string_view target_alias) {
+    lens_ = std::move(lens);
+    lens_target_alias_.assign(target_alias.data(), target_alias.size());
+    lens_compile_failed_ = (lens_ == nullptr);
+    return *this;
+}
+
+Query &Query::with_lens_json(std::string_view lens_json,
+                             std::string_view target_alias) {
+    auto res = dendron::CompiledLens::compile_json(lens_json);
+    if (res.ok()) {
+        lens_ = std::move(res.value());
+        lens_compile_failed_ = false;
+    } else {
+        lens_.reset();
+        lens_compile_failed_ = true;
+    }
+    lens_target_alias_.assign(target_alias.data(), target_alias.size());
+    return *this;
+}
+
+Query &Query::with_lens_lite3(const lite3cpp::Buffer& lens_ast_buf,
+                              std::string_view target_alias) {
+    auto res = dendron::CompiledLens::compile_lite3(lens_ast_buf);
+    if (res.ok()) {
+        lens_ = std::move(res.value());
+        lens_compile_failed_ = false;
+    } else {
+        lens_.reset();
+        lens_compile_failed_ = true;
+    }
+    lens_target_alias_.assign(target_alias.data(), target_alias.size());
+    return *this;
+}
+
+lite3cpp::Buffer Query::execute_projected_to_buffer(std::string_view alias,
+                                                    lite3cpp::BufferView lens_ctx) {
+    using namespace lite3cpp::literals;
+    lite3cpp::Buffer out_arr;
+    out_arr.init_array();
+    if (lens_compile_failed_ || !lens_) {
+        return out_arr;
+    }
+
+    auto rows = execute();
+    if (rows.empty()) {
+        return out_arr;
+    }
+
+    lite3cpp::Buffer principal_ctx_buf;
+    lite3cpp::BufferView effective_ctx = lens_ctx;
+    if (effective_ctx.size() == 0) {
+        principal_ctx_buf.init_object();
+        principal_ctx_buf.set_i64(0, "principal_id"_hk, static_cast<int64_t>(principal_id_));
+        effective_ctx = principal_ctx_buf.view();
+    }
+
+    const std::string_view eff_alias =
+        !alias.empty() ? alias
+                       : (!lens_target_alias_.empty() ? std::string_view(lens_target_alias_)
+                                                      : std::string_view(root_alias_));
+
+    // Resolve alias -> slot index in ResultRow::nodes (0 = root_alias_, 1..N = traversal targets).
+    size_t target_idx = 0;
+    if (!eff_alias.empty() && eff_alias != root_alias_) {
+        size_t idx = 1;
+        for (const auto& step : steps_) {
+            const std::string_view step_target = std::visit(
+                [](const auto& s) -> std::string_view { return s.target_alias; }, step);
+            if (step_target == eff_alias) {
+                target_idx = idx;
+                break;
+            }
+            ++idx;
+        }
+    }
+
+    lite3cpp::Buffer projected_buf(512);
+    for (const auto& row : rows) {
+        if (row.nodes.empty()) continue;
+        const std::shared_ptr<Node>& target_node =
+            (target_idx < row.nodes.size()) ? row.nodes[target_idx] : row.nodes.back();
+        if (!target_node) continue;
+
+        lite3cpp::BufferView pv = target_node->payload_view();
+        if (pv.size() < sizeof(lite3cpp::PackedNodeLayout)) continue;
+
+        auto res = lens_->apply(pv, projected_buf, effective_ctx);
+        if (!res.ok()) {
+            // Fail closed: do not leak partial/unredacted rows on lens failure.
+            out_arr.clear();
+            out_arr.init_array();
+            return out_arr;
+        }
+        out_arr.arr_append_bytes(
+            0, std::span<const std::byte>(
+                   reinterpret_cast<const std::byte*>(projected_buf.data()),
+                   projected_buf.size()));
+    }
+    return out_arr;
+}
+
 lite3cpp::Buffer Query::execute_to_buffer() {
+    if (lens_ || lens_compile_failed_) {
+        return execute_projected_to_buffer();
+    }
     if (flat_rows_) {
         return execute_to_flat_buffer();
     }
@@ -1809,6 +1915,17 @@ Query &Query::resume(const std::vector<uint64_t>& starting_nodes, const lite3cpp
     }
     if (auto filters_ofs = bv.try_get_arr(0, "filters"_hk)) {
         parse_filter_nodes(query_buf, *filters_ofs, root_filters_);
+    }
+
+    if (auto lt = root.try_get(l3std::field<"lens_target_alias", std::string_view>{})) {
+        lens_target_alias_.assign(lt->data(), lt->size());
+    }
+    if (auto lens_bytes = bv.try_get_bytes(0, "lens_ast"_hk)) {
+        auto ast_buf = lite3cpp::Buffer::from_view(
+            reinterpret_cast<const uint8_t*>(lens_bytes->data()), lens_bytes->size());
+        with_lens_lite3(ast_buf, lens_target_alias_);
+    } else if (auto lens_json = bv.try_get_str(0, "lens_ast"_hk)) {
+        with_lens_json(*lens_json, lens_target_alias_);
     }
 
     return *this;

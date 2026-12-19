@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dendron/lens_lite3.hpp"
 #include "L3KVG/Engine.hpp"
 #include "L3KVG/QueryResult.hpp"
 #include "buffer.hpp"
@@ -119,6 +120,23 @@ public:
   lite3cpp::Buffer execute_to_flat_buffer();
   lite3cpp::Buffer execute_to_buffer();
 
+  // Dendron Lite3 Lens server-side projection/redaction
+  Query &with_lens(std::shared_ptr<const dendron::CompiledLens> lens,
+                   std::string_view target_alias = "");
+  Query &with_lens_json(std::string_view lens_json,
+                        std::string_view target_alias = "");
+  Query &with_lens_lite3(const lite3cpp::Buffer& lens_ast_buf,
+                         std::string_view target_alias = "");
+  [[nodiscard]] bool has_lens() const noexcept { return lens_ != nullptr; }
+  [[nodiscard]] bool lens_compile_failed() const noexcept { return lens_compile_failed_; }
+
+  /// Executes the query and applies the attached `lite3.lens@1` program to each
+  /// matched vertex payload directly `BufferView -> Buffer`, packing each projected
+  /// binary Lite3 object into an output Lite3 array of Bytes.
+  /// Fail-closed: returns an empty array if lens compilation or execution failed.
+  lite3cpp::Buffer execute_projected_to_buffer(std::string_view alias = "",
+                                               lite3cpp::BufferView lens_ctx = {});
+
   // Federation & Server Extensions
   static lite3cpp::Buffer serialize_results(const std::vector<ResultRow>& rows);
   static lite3cpp::Buffer serialize_flat_results(const std::vector<ResultRow>& rows);
@@ -188,6 +206,9 @@ private:
   std::vector<Step> steps_;
   FilterGroup root_filters_;
   std::vector<FilterHas> filters_has_;
+  std::shared_ptr<const dendron::CompiledLens> lens_;
+  std::string lens_target_alias_;
+  bool lens_compile_failed_ = false;
   std::vector<ReturnStep> projections_;
   std::vector<SortStep> sorts_;
   std::vector<GroupStep> groups_;
