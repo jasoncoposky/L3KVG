@@ -292,6 +292,123 @@ TEST(L3KVGActiveObjects, StrictPrefixInterceptionBlocksBadPutNodeAndTransformBlo
     EXPECT_EQ(read_stored_i64(engine, node_key, "worm"_hk), 10);
 }
 
+TEST(L3KVGActiveObjects, SpoofedTypeTagCannotBypassBoundPrefixAndUnboundTaggedBuffersUnaffected) {
+    ScopedTempDir tmp("antispoof");
+    Engine engine(tmp.path.string());
+
+    auto lock_type = compile_lock_type();
+
+    // Register a permissive ActiveType (no required fields, no invariants, no transition guards)
+    ActiveTypeDef permissive_def;
+    permissive_def.name = "permissive.Any";
+    permissive_def.version = "1";
+    auto permissive_compiled = ActiveType::compile(permissive_def);
+    ASSERT_TRUE(permissive_compiled.ok());
+    auto permissive_type = permissive_compiled.value();
+    ASSERT_TRUE(engine.active_type_registry().register_type(permissive_type));
+
+    // Bind "n:" strictly to test.Lock@1
+    engine.bind_active_type_prefix("n:", lock_type);
+
+    lite3cpp::Buffer init_buf(256);
+    init_buf.init_object();
+    init_buf.set_i64(0, "worm"_hk, 100);
+    ASSERT_NO_THROW(engine.put_node(101, std::string(reinterpret_cast<const char*>(init_buf.data()), init_buf.size())));
+    const std::string node_key(KeyBuilder::node_key(101));
+    EXPECT_EQ(read_stored_i64(engine, node_key, "worm"_hk), 100);
+
+    // Craft a spoofed payload stamped with permissive.Any@1 and violating test.Lock@1 (worm = 10 < 100)
+    lite3cpp::Buffer spoofed(256);
+    spoofed.init_object();
+    spoofed.set_str(0, "__type"_hk, "permissive.Any@1");
+    spoofed.set_i64(0, "__fp"_hk, static_cast<int64_t>(permissive_type->type_fingerprint()));
+    spoofed.set_i64(0, "worm"_hk, 10);
+
+    // Bound prefix MUST win over spoofed buffer tags in resolve_active_type
+    auto resolved = engine.resolve_active_type(node_key, spoofed.view());
+    ASSERT_NE(resolved, nullptr);
+    EXPECT_EQ(resolved->qualified_name(), "test.Lock@1");
+
+    // Spoofed put_node MUST fail closed without mutating storage
+    EXPECT_THROW(
+        engine.put_node(101, std::string(reinterpret_cast<const char*>(spoofed.data()), spoofed.size())),
+        std::runtime_error);
+    EXPECT_EQ(read_stored_i64(engine, node_key, "worm"_hk), 100);
+
+    // Spoofed put_active MUST fail closed without mutating storage
+    auto bad_active = engine.put_active(node_key, spoofed.view());
+    ASSERT_FALSE(bad_active.ok);
+    EXPECT_EQ(bad_active.check_name, "worm_monotonic");
+    EXPECT_EQ(read_stored_i64(engine, node_key, "worm"_hk), 100);
+
+    // Spoofed transform_blob lens that stamps permissive.Any@1 and shrinks worm to 10 MUST fail closed
+    auto lens_schema = default_lens_schema();
+    AstBuilder lb;
+    NodeId c_all = make_node(lb, *lens_schema, "lite3.lens.copy_all").build();
+    NodeId set_t = make_node(lb, *lens_schema, "lite3.lens.set")
+                       .attr("key", Value::from_string("__type"))
+                       .child(make_node(lb, *lens_schema, "core.literal.str")
+                                  .attr("value", Value::from_string("permissive.Any@1"))
+                                  .build())
+                       .build();
+    NodeId set_fp = make_node(lb, *lens_schema, "lite3.lens.set")
+                        .attr("key", Value::from_string("__fp"))
+                        .child(make_node(lb, *lens_schema, "core.literal.i64")
+                                   .attr("value", Value::from_i64(static_cast<int64_t>(permissive_type->type_fingerprint())))
+                                   .build())
+                        .build();
+    NodeId set_w = make_node(lb, *lens_schema, "lite3.lens.set")
+                       .attr("key", Value::from_string("worm"))
+                       .child(make_node(lb, *lens_schema, "core.literal.i64")
+                                  .attr("value", Value::from_i64(10))
+                                  .build())
+                       .build();
+    NodeId seq = make_node(lb, *lens_schema, "core.control.seq")
+                     .child(c_all)
+                     .child(set_t)
+                     .child(set_fp)
+                     .child(set_w)
+                     .build();
+    lb.add_root(seq);
+    auto spoof_lens = CompiledLens::compile(lb.build_mutable(), lens_schema);
+    ASSERT_TRUE(spoof_lens.ok());
+
+    lite3cpp::Buffer out(256);
+    EXPECT_FALSE(engine.transform_blob(node_key, *spoof_lens.value(), out));
+    EXPECT_EQ(out.size(), 0u);
+    EXPECT_EQ(read_stored_i64(engine, node_key, "worm"_hk), 100);
+
+    // Now unbind "n:" and bind an UNRELATED prefix "locks:" so has_active_prefixes_ remains true.
+    // Tagged buffers on unbound prefixes ("raw:", "n:") MUST be completely unaffected by transform_blob and put_node.
+    ASSERT_TRUE(engine.unbind_active_type_prefix("n:"));
+    engine.bind_active_type_prefix("locks:", lock_type);
+
+    lite3cpp::Buffer tagged_lock(256);
+    tagged_lock.init_object();
+    tagged_lock.set_str(0, "__type"_hk, "test.Lock@1");
+    tagged_lock.set_i64(0, "__fp"_hk, static_cast<int64_t>(lock_type->type_fingerprint()));
+    tagged_lock.set_i64(0, "worm"_hk, 100);
+    const std::string tagged_bytes(reinterpret_cast<const char*>(tagged_lock.data()), tagged_lock.size());
+
+    // Unbound "raw:" with test.Lock@1-tagged buffer: shrinking transform_blob succeeds unaffected
+    engine.get_store()->put("raw:tagged", tagged_bytes);
+    auto shrink_lens = compile_set_worm_lens(25);
+    ASSERT_TRUE(engine.transform_blob("raw:tagged", *shrink_lens, out));
+    EXPECT_EQ(out.try_get_i64(0, "worm"_hk), 25);
+    EXPECT_EQ(read_stored_i64(engine, "raw:tagged", "worm"_hk), 25);
+
+    // Unbound "n:" with test.Lock@1-tagged buffer: shrinking put_node succeeds unaffected
+    ASSERT_NO_THROW(engine.put_node(202, tagged_bytes));
+    lite3cpp::Buffer tagged_shrink(256);
+    tagged_shrink.init_object();
+    tagged_shrink.set_str(0, "__type"_hk, "test.Lock@1");
+    tagged_shrink.set_i64(0, "__fp"_hk, static_cast<int64_t>(lock_type->type_fingerprint()));
+    tagged_shrink.set_i64(0, "worm"_hk, 25);
+    ASSERT_NO_THROW(
+        engine.put_node(202, std::string(reinterpret_cast<const char*>(tagged_shrink.data()), tagged_shrink.size())));
+    EXPECT_EQ(read_stored_i64(engine, KeyBuilder::node_key(202), "worm"_hk), 25);
+}
+
 TEST(L3KVGActiveObjects, LazyV1ToV2MigrationOnUpdate) {
     ScopedTempDir tmp("migrate");
     Engine engine(tmp.path.string());

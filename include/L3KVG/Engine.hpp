@@ -155,9 +155,10 @@ public:
   bool unbind_active_type_prefix(std::string_view prefix);
 
   /// Resolves the ActiveType governing `key` / `payload`.
-  /// Precedence: buffer `"__fp"`/`"__type"` tag -> longest matching bound prefix.
-  /// If both match the same type name at different versions, the bound prefix's target
-  /// version wins so lazy v1 -> v2 migration triggers automatically.
+  /// Precedence: longest matching bound prefix in `active_prefixes_` -> buffer
+  /// `"__fp"`/`"__type"` tag (via `active_types_.resolve_from_buffer(payload)` when
+  /// `!payload.empty()`). Bound prefix always wins unconditionally so spoofed payload
+  /// tags cannot bypass prefix governance and lazy v1 -> v2 migration triggers automatically.
   [[nodiscard]] std::shared_ptr<const dendron::ActiveType> resolve_active_type(
       std::string_view key,
       lite3cpp::BufferView payload = {}) const;

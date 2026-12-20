@@ -632,12 +632,12 @@ void Engine::put_node(uint64_t id, std::string payload) {
 
   std::string key = std::string(KeyBuilder::node_key(id));
   if (has_active_prefixes_.load(std::memory_order_acquire)) [[unlikely]] {
-      lite3cpp::BufferView new_view;
-      if (binary_payload.size() >= sizeof(lite3cpp::PackedNodeLayout)) {
-          new_view = lite3cpp::BufferView(
-              reinterpret_cast<const uint8_t*>(binary_payload.data()), binary_payload.size());
-      }
-      if (auto active_type = resolve_active_type(key, new_view)) {
+      if (auto active_type = resolve_active_type(key)) {
+          lite3cpp::BufferView new_view;
+          if (binary_payload.size() >= sizeof(lite3cpp::PackedNodeLayout)) {
+              new_view = lite3cpp::BufferView(
+                  reinterpret_cast<const uint8_t*>(binary_payload.data()), binary_payload.size());
+          }
           {
               std::lock_guard<std::mutex> rmw_lock(node_rmw_locks_[id % node_rmw_locks_.size()]);
               dendron::EvalFrame frame;
@@ -1444,7 +1444,7 @@ bool Engine::transform_blob(std::string_view key,
     }
 
     if (has_active_prefixes_.load(std::memory_order_acquire)) [[unlikely]] {
-        if (auto active_type = resolve_active_type(key, out.view())) {
+        if (auto active_type = resolve_active_type(key)) {
             dendron::EvalFrame frame;
             auto vr = active_type->validate(out.view(), frame, lens_ctx);
             if (!vr.ok) {
@@ -1522,31 +1522,19 @@ bool Engine::unbind_active_type_prefix(std::string_view prefix) {
 std::shared_ptr<const dendron::ActiveType> Engine::resolve_active_type(
     std::string_view key,
     lite3cpp::BufferView payload) const {
-    std::shared_ptr<const dendron::ActiveType> tag_type;
-    if (!payload.empty()) {
-        tag_type = active_types_.resolve_from_buffer(payload);
-    }
-
-    std::shared_ptr<const dendron::ActiveType> prefix_type;
     if (has_active_prefixes_.load(std::memory_order_acquire)) {
         std::shared_lock<std::shared_mutex> lock(active_prefix_mu_);
         for (const auto& [prefix, type] : active_prefixes_) {
             if (key.starts_with(prefix)) {
-                prefix_type = type;
-                break;
+                return type;
             }
         }
     }
 
-    if (tag_type && prefix_type) {
-        // When a bound prefix targets a different version of the same type name,
-        // the prefix's target version wins so lazy v1 -> v2 migration triggers automatically.
-        if (prefix_type->name() == tag_type->name() && prefix_type->version() != tag_type->version()) {
-            return prefix_type;
-        }
-        return tag_type;
+    if (!payload.empty()) {
+        return active_types_.resolve_from_buffer(payload);
     }
-    return tag_type ? tag_type : prefix_type;
+    return nullptr;
 }
 
 dendron::ActiveValidationResult Engine::put_active(
