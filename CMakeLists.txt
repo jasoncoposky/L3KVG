@@ -82,6 +82,7 @@ target_link_libraries(l3kvg_engine PUBLIC
     lite3-cpp
     l3std
     dendron_lens_lite3
+    dendron_active_lite3
     libzmq
     cppzmq
     
@@ -127,6 +128,10 @@ target_link_libraries(test_federation_resolver PRIVATE l3kvg_engine gtest_main T
 add_executable(test_dendron_lens tests/test_dendron_lens.cpp)
 target_link_libraries(test_dendron_lens PRIVATE l3kvg_engine gtest_main Threads::Threads)
 add_test(NAME test_dendron_lens COMMAND test_dendron_lens)
+
+add_executable(test_active_objects tests/test_active_objects.cpp)
+target_link_libraries(test_active_objects PRIVATE l3kvg_engine gtest_main Threads::Threads)
+add_test(NAME test_active_objects COMMAND test_active_objects)
 
 add_executable(test_shard_pushdown tests/test_shard_pushdown.cpp)
 target_link_libraries(test_shard_pushdown PRIVATE l3kvg_engine gtest_main Threads::Threads)

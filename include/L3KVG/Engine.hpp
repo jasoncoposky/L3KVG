@@ -20,6 +20,7 @@
 #include "L3KVG/HLC.hpp"
 #include "L3KVG/LabelRegistry.hpp"
 #include "dendron/lens_lite3.hpp"
+#include "dendron/active_lite3.hpp"
 #include "L3KVG/ShardPushdown.hpp"
 #include "L3KVG/AdjacencyStore.hpp"
 #include "L3KVG/BinaryEdgeWAL.hpp"
@@ -146,6 +147,43 @@ public:
   /// directly across local L3KV storage shards in parallel without materializing records.
   [[nodiscard]] ShardAggResult pushdown_aggregate(const ShardAggRequest& req);
 
+  // Active Object Type Registry & Atomic Mutations
+  dendron::ActiveTypeRegistry& active_type_registry() noexcept { return active_types_; }
+  const dendron::ActiveTypeRegistry& active_type_registry() const noexcept { return active_types_; }
+
+  void bind_active_type_prefix(std::string prefix, std::shared_ptr<const dendron::ActiveType> type);
+  bool unbind_active_type_prefix(std::string_view prefix);
+
+  /// Resolves the ActiveType governing `key` / `payload`.
+  /// Precedence: buffer `"__fp"`/`"__type"` tag -> longest matching bound prefix.
+  /// If both match the same type name at different versions, the bound prefix's target
+  /// version wins so lazy v1 -> v2 migration triggers automatically.
+  [[nodiscard]] std::shared_ptr<const dendron::ActiveType> resolve_active_type(
+      std::string_view key,
+      lite3cpp::BufferView payload = {}) const;
+
+  /// Atomically validates `payload`, lazily migrates any older-version existing record
+  /// before checking transition guards under `node_rmw_locks_`, persists to `store_`,
+  /// and invalidates the node cache when `key` is a node key (`n:{hex}`).
+  [[nodiscard]] dendron::ActiveValidationResult put_active(
+      std::string_view key,
+      lite3cpp::BufferView payload,
+      std::shared_ptr<const dendron::ActiveType> explicit_type = nullptr,
+      uint32_t principal_id = INTERNAL_UID,
+      lite3cpp::BufferView ctx = {});
+
+  /// Atomically loads the existing record under `node_rmw_locks_`, lazily migrates from
+  /// an older version if needed, executes `method_name` (precondition + lens body +
+  /// invariants + transition guards), persists `out`, and invalidates the node cache
+  /// when `key` is a node key (`n:{hex}`). Fails closed and clears `out` on error.
+  [[nodiscard]] dendron::ActiveValidationResult invoke_active_method(
+      std::string_view key,
+      std::string_view method_name,
+      lite3cpp::Buffer& out,
+      std::shared_ptr<const dendron::ActiveType> explicit_type = nullptr,
+      uint32_t principal_id = INTERNAL_UID,
+      lite3cpp::BufferView ctx = {});
+
 private:
   struct CacheShard {
     mutable std::mutex mutex;
@@ -191,6 +229,11 @@ private:
   
   HLCProvider hlc_;
   SREMetrics metrics_;
+
+  dendron::ActiveTypeRegistry active_types_;
+  mutable std::shared_mutex active_prefix_mu_;
+  std::vector<std::pair<std::string, std::shared_ptr<const dendron::ActiveType>>> active_prefixes_;
+  std::atomic<bool> has_active_prefixes_{false};
 };
 
 } // namespace l3kvg
