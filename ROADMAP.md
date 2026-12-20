@@ -25,6 +25,7 @@ This document outlines the strategic direction for L3KVG following the successfu
 ## Pillar 4: Hardware-Level Optimization (Peak Performance)
 **Goal:** Push L3KVG from sub-millisecond to nanosecond-scale performance.
 
+*   **Zero-Copy Dendron Mobile Compute (Completed):** Server-side `lite3.lens@1` projection & atomic `T` transforms, parallel 8-shard `BytecodeVM` predicate & grouped aggregation pushdown (`PUSHDOWN` wire opcode, bounded compiled-AST cache, partial-agg federated merge, `RemoteL3KVClient::transform_remote` / `pushdown_remote`).
 *   **GPU-Accelerated Scans**: Offload massive Bloom filter prunings and global graph scans to CUDA or Vulkan.
 *   **Tiered Storage Architecture**: Implement a "Hot/Warm/Cold" storage strategy (In-Memory -> NVMe -> S3/Object Store) to support petabyte-scale federated graphs.
 *   **RDMA Transport**: Explore Remote Direct Memory Access (RDMA) for zero-copy, zero-CPU cross-node data transfers in high-speed data center environments.

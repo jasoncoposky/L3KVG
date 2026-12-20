@@ -11,10 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <future>
+#include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -89,27 +92,23 @@ struct CompiledFieldPath {
         return true;
     }
 
-    /// Reads numeric field (Int64 or Float64) zero-copy as double.
+    /// Reads numeric field (Int64 or Float64) zero-copy as double via single-probe lookup.
     [[nodiscard]] bool read_numeric(lite3cpp::BufferView view, double& out_val) const noexcept {
         size_t parent_ofs = 0;
         if (!resolve_parent(view, parent_ofs)) return false;
-        const auto& leaf = hks.back();
-        const auto t = view.get_type_noexcept(parent_ofs, leaf);
-        if (t == lite3cpp::Type::Int64) {
-            if (auto v = view.try_get_i64(parent_ofs, leaf)) {
-                out_val = static_cast<double>(*v);
-                return true;
-            }
-        } else if (t == lite3cpp::Type::Float64) {
-            if (auto v = view.try_get_f64(parent_ofs, leaf)) {
-                out_val = *v;
-                return true;
-            }
+        const auto val = view.try_get_value(parent_ofs, hks.back());
+        if (val.type == lite3cpp::Type::Int64) {
+            out_val = static_cast<double>(val.scalar.i64);
+            return true;
+        }
+        if (val.type == lite3cpp::Type::Float64) {
+            out_val = val.scalar.f64;
+            return true;
         }
         return false;
     }
 
-    /// Reads group key as std::string_view (using `scratch` only for non-string scalar formatting).
+    /// Reads group key as std::string_view via single-probe lookup (using `scratch` only for non-string formatting).
     [[nodiscard]] std::string_view read_group_key(lite3cpp::BufferView view,
                                                   std::string& scratch) const {
         if (hks.empty()) {
@@ -119,31 +118,18 @@ struct CompiledFieldPath {
         if (!resolve_parent(view, parent_ofs)) {
             return {};
         }
-        const auto& leaf = hks.back();
-        const auto t = view.get_type_noexcept(parent_ofs, leaf);
-        switch (t) {
+        const auto val = view.try_get_value(parent_ofs, hks.back());
+        switch (val.type) {
             case lite3cpp::Type::String:
-                if (auto sv = view.try_get_str(parent_ofs, leaf)) {
-                    return *sv;
-                }
-                return {};
+                return val.str;
             case lite3cpp::Type::Int64:
-                if (auto v = view.try_get_i64(parent_ofs, leaf)) {
-                    scratch = std::to_string(*v);
-                    return scratch;
-                }
-                return {};
+                scratch = std::to_string(val.scalar.i64);
+                return scratch;
             case lite3cpp::Type::Bool:
-                if (auto v = view.try_get_bool(parent_ofs, leaf)) {
-                    return *v ? std::string_view("true") : std::string_view("false");
-                }
-                return {};
+                return val.scalar.b ? std::string_view("true") : std::string_view("false");
             case lite3cpp::Type::Float64:
-                if (auto v = view.try_get_f64(parent_ofs, leaf)) {
-                    scratch = std::to_string(*v);
-                    return scratch;
-                }
-                return {};
+                scratch = std::to_string(val.scalar.f64);
+                return scratch;
             default:
                 return {};
         }
@@ -350,12 +336,30 @@ lite3cpp::Buffer ShardScanResult::to_lite3_buffer() const {
     return out;
 }
 
-lite3cpp::Buffer ShardAggResult::to_lite3_buffer() const {
-    lite3cpp::Buffer out(groups.size() * 128 + 256);
+lite3cpp::Buffer ShardAggResult::to_lite3_buffer(bool partial) const {
+    lite3cpp::Buffer out(groups.size() * (partial ? 256 : 128) + 256);
     out.init_object();
     out.set_i64(0, "records_scanned"_hk, static_cast<int64_t>(records_scanned));
     out.set_i64(0, "records_matched"_hk, static_cast<int64_t>(records_matched));
     out.set_i64(0, "shards_visited"_hk, static_cast<int64_t>(shards_visited));
+    if (partial) {
+        out.set_bool(0, "partial"_hk, true);
+        size_t g_ofs = out.set_obj(0, "groups"_hk);
+        for (const auto& [gkey, metrics] : partial_groups) {
+            const lite3cpp::HashedKey ghk(gkey);
+            size_t m_ofs = out.set_obj(g_ofs, ghk);
+            for (const auto& [mname, acc] : metrics) {
+                size_t a_ofs = out.set_obj(m_ofs, lite3cpp::HashedKey(mname));
+                out.set_i64(a_ofs, "count"_hk, static_cast<int64_t>(acc.count));
+                out.set_f64(a_ofs, "sum"_hk, acc.sum);
+                out.set_f64(a_ofs, "min"_hk, acc.has_value ? acc.min_val : 0.0);
+                out.set_f64(a_ofs, "max"_hk, acc.has_value ? acc.max_val : 0.0);
+                out.set_bool(a_ofs, "has_value"_hk, acc.has_value);
+            }
+        }
+        return out;
+    }
+
     size_t g_ofs = out.set_obj(0, "groups"_hk);
     for (const auto& [gkey, metrics] : groups) {
         const lite3cpp::HashedKey ghk(gkey);
@@ -365,6 +369,64 @@ lite3cpp::Buffer ShardAggResult::to_lite3_buffer() const {
         }
     }
     return out;
+}
+
+bool ShardAggResult::merge_partial_buffers(
+    std::span<const lite3cpp::BufferView> partials,
+    const std::vector<AggMetricSpec>& metrics,
+    ShardAggResult& out) {
+    out = ShardAggResult{};
+    for (const auto& pv : partials) {
+        if (pv.size() < lite3cpp::config::node_size) {
+            return false;
+        }
+        if (!pv.try_get_bool(0, "partial"_hk).value_or(false)) {
+            return false;
+        }
+        out.records_scanned += static_cast<uint64_t>(pv.try_get_i64(0, "records_scanned"_hk).value_or(0));
+        out.records_matched += static_cast<uint64_t>(pv.try_get_i64(0, "records_matched"_hk).value_or(0));
+        out.shards_visited += static_cast<uint64_t>(pv.try_get_i64(0, "shards_visited"_hk).value_or(0));
+
+        auto g_ofs = pv.try_get_obj(0, "groups"_hk);
+        if (!g_ofs.has_value()) {
+            continue;
+        }
+        for (auto git = pv.begin(*g_ofs); git != pv.end(*g_ofs); ++git) {
+            const auto entry = *git;
+            const std::string gkey(entry.key);
+            auto m_ofs = pv.try_get_obj(*g_ofs, lite3cpp::HashedKey(gkey));
+            if (!m_ofs.has_value()) {
+                continue;
+            }
+            auto& dst_group = out.partial_groups[gkey];
+            for (const auto& spec : metrics) {
+                auto a_ofs = pv.try_get_obj(*m_ofs, lite3cpp::HashedKey(spec.name));
+                if (!a_ofs.has_value()) {
+                    continue;
+                }
+                AggMetricValue acc;
+                acc.count = static_cast<uint64_t>(pv.try_get_i64(*a_ofs, "count"_hk).value_or(0));
+                acc.sum = pv.try_get_f64(*a_ofs, "sum"_hk).value_or(0.0);
+                acc.min_val = pv.try_get_f64(*a_ofs, "min"_hk).value_or(0.0);
+                acc.max_val = pv.try_get_f64(*a_ofs, "max"_hk).value_or(0.0);
+                acc.has_value = pv.try_get_bool(*a_ofs, "has_value"_hk).value_or(false);
+                dst_group[spec.name].merge_from(acc);
+            }
+        }
+    }
+
+    for (const auto& [gkey, pmetrics] : out.partial_groups) {
+        auto& dst = out.groups[gkey];
+        for (const auto& spec : metrics) {
+            auto it = pmetrics.find(spec.name);
+            if (it != pmetrics.end()) {
+                dst[spec.name] = it->second.value(spec.kind);
+            } else {
+                dst[spec.name] = 0.0;
+            }
+        }
+    }
+    return true;
 }
 
 // ============================================================================
@@ -396,7 +458,7 @@ ShardScanResult Engine::pushdown_scan(const ShardScanRequest& req) {
                 }
                 ++local.matched;
                 if (req.projection_lens) {
-                    ExecResult lr = req.projection_lens->apply(view, proj_scratch, req.ctx);
+                    ExecResult lr = req.projection_lens->apply(view, proj_scratch, frame, req.ctx);
                     if (!lr.ok()) {
                         return true;
                     }
@@ -579,11 +641,144 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
 
     for (const auto& [gkey, accs] : merged) {
         auto& out_metrics = result.groups[gkey];
+        auto& out_partial = result.partial_groups[gkey];
         for (size_t mi = 0; mi < n_metrics; ++mi) {
             out_metrics[req.metrics[mi].name] = accs[mi].value(req.metrics[mi].kind);
+            out_partial[req.metrics[mi].name] = accs[mi];
         }
     }
     return result;
+}
+
+// ============================================================================
+// Bounded Compiled AST Cache (shared by PUSHDOWN and TRANSFORM RPCs)
+// ============================================================================
+
+namespace {
+
+constexpr size_t kMaxCachedAstEntries = 256;
+
+struct AstCacheState {
+    std::shared_mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<const CompiledShardPredicate>> predicates;
+    std::unordered_map<std::string, std::shared_ptr<const CompiledLens>> lenses;
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+};
+
+AstCacheState& ast_cache() {
+    static AstCacheState state;
+    return state;
+}
+
+std::string make_ast_cache_key(std::span<const uint8_t> bytes, bool is_binary, uint64_t schema_fp) {
+    std::string key;
+    key.reserve(1 + sizeof(uint64_t) + bytes.size());
+    key.push_back(is_binary ? '\x01' : '\x00');
+    const char* fp_bytes = reinterpret_cast<const char*>(&schema_fp);
+    key.append(fp_bytes, sizeof(uint64_t));
+    if (!bytes.empty()) {
+        key.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }
+    return key;
+}
+
+}  // namespace
+
+Result<std::shared_ptr<const CompiledShardPredicate>> compile_shard_predicate_cached(
+    std::span<const uint8_t> ast_bytes,
+    bool is_binary_lite3) {
+    auto schema = default_lens_schema();
+    const std::string key = make_ast_cache_key(ast_bytes, is_binary_lite3, schema->fingerprint());
+    auto& cache = ast_cache();
+
+    {
+        std::shared_lock<std::shared_mutex> lk(cache.mu);
+        if (auto it = cache.predicates.find(key); it != cache.predicates.end()) {
+            cache.hits.fetch_add(1, std::memory_order_relaxed);
+            return Result<std::shared_ptr<const CompiledShardPredicate>>::success(it->second);
+        }
+    }
+
+    cache.misses.fetch_add(1, std::memory_order_relaxed);
+    auto compiled = is_binary_lite3
+                        ? CompiledShardPredicate::compile_lite3(
+                              lite3cpp::Buffer::from_view(ast_bytes.data(), ast_bytes.size()),
+                              schema)
+                        : CompiledShardPredicate::compile_json(
+                              std::string_view(reinterpret_cast<const char*>(ast_bytes.data()),
+                                               ast_bytes.size()),
+                              schema);
+    if (!compiled.ok()) {
+        return compiled;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lk(cache.mu);
+        if (cache.predicates.size() >= kMaxCachedAstEntries) {
+            cache.predicates.clear();
+        }
+        cache.predicates.emplace(key, compiled.value());
+    }
+    return compiled;
+}
+
+Result<std::shared_ptr<const CompiledLens>> compile_lens_cached(
+    std::span<const uint8_t> ast_bytes,
+    bool is_binary_lite3) {
+    auto schema = default_lens_schema();
+    const std::string key = make_ast_cache_key(ast_bytes, is_binary_lite3, schema->fingerprint());
+    auto& cache = ast_cache();
+
+    {
+        std::shared_lock<std::shared_mutex> lk(cache.mu);
+        if (auto it = cache.lenses.find(key); it != cache.lenses.end()) {
+            cache.hits.fetch_add(1, std::memory_order_relaxed);
+            return Result<std::shared_ptr<const CompiledLens>>::success(it->second);
+        }
+    }
+
+    cache.misses.fetch_add(1, std::memory_order_relaxed);
+    auto compiled = is_binary_lite3
+                        ? CompiledLens::compile_lite3(
+                              lite3cpp::Buffer::from_view(ast_bytes.data(), ast_bytes.size()),
+                              schema)
+                        : CompiledLens::compile_json(
+                              std::string_view(reinterpret_cast<const char*>(ast_bytes.data()),
+                                               ast_bytes.size()),
+                              schema);
+    if (!compiled.ok()) {
+        return compiled;
+    }
+
+    {
+        std::unique_lock<std::shared_mutex> lk(cache.mu);
+        if (cache.lenses.size() >= kMaxCachedAstEntries) {
+            cache.lenses.clear();
+        }
+        cache.lenses.emplace(key, compiled.value());
+    }
+    return compiled;
+}
+
+CompiledAstCacheStats compiled_ast_cache_stats() noexcept {
+    auto& cache = ast_cache();
+    std::shared_lock<std::shared_mutex> lk(cache.mu);
+    CompiledAstCacheStats st;
+    st.hits = cache.hits.load(std::memory_order_relaxed);
+    st.misses = cache.misses.load(std::memory_order_relaxed);
+    st.predicate_entries = cache.predicates.size();
+    st.lens_entries = cache.lenses.size();
+    return st;
+}
+
+void clear_compiled_ast_cache() noexcept {
+    auto& cache = ast_cache();
+    std::unique_lock<std::shared_mutex> lk(cache.mu);
+    cache.predicates.clear();
+    cache.lenses.clear();
+    cache.hits.store(0, std::memory_order_relaxed);
+    cache.misses.store(0, std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -609,23 +804,23 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
     const std::string_view prefix = req_env.try_get_str(0, "prefix"_hk).value_or("");
     const std::string_view start_key = req_env.try_get_str(0, "start_key"_hk).value_or("");
 
-    // Compile optional predicate (binary Lite3 or JSON string)
+    // Compile optional predicate (binary Lite3 or JSON string) via bounded AST cache
     std::shared_ptr<const CompiledShardPredicate> pred;
-    const auto ptype = req_env.get_type_noexcept(0, "predicate_ast"_hk);
-    if (ptype == lite3cpp::Type::Bytes) {
-        if (auto bytes = req_env.try_get_bytes(0, "predicate_ast"_hk)) {
-            auto buf = lite3cpp::Buffer::from_view(
-                reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
-            auto res = CompiledShardPredicate::compile_lite3(buf);
-            if (!res.ok()) return make_err("predicate_compile_failed");
-            pred = std::move(res.value());
-        }
-    } else if (ptype == lite3cpp::Type::String) {
-        if (auto jstr = req_env.try_get_str(0, "predicate_ast"_hk)) {
-            auto res = CompiledShardPredicate::compile_json(*jstr);
-            if (!res.ok()) return make_err("predicate_compile_failed");
-            pred = std::move(res.value());
-        }
+    const auto pval = req_env.try_get_value(0, "predicate_ast"_hk);
+    if (pval.type == lite3cpp::Type::Bytes) {
+        auto res = compile_shard_predicate_cached(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pval.bytes.data()),
+                                     pval.bytes.size()),
+            /*is_binary_lite3=*/true);
+        if (!res.ok()) return make_err("predicate_compile_failed");
+        pred = std::move(res.value());
+    } else if (pval.type == lite3cpp::Type::String) {
+        auto res = compile_shard_predicate_cached(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pval.str.data()),
+                                     pval.str.size()),
+            /*is_binary_lite3=*/false);
+        if (!res.ok()) return make_err("predicate_compile_failed");
+        pred = std::move(res.value());
     }
 
     // Optional caller ctx buffer
@@ -657,7 +852,8 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
                 }
             }
         }
-        return engine.pushdown_aggregate(areq).to_lite3_buffer();
+        const bool partial = req_env.try_get_bool(0, "partial"_hk).value_or(false);
+        return engine.pushdown_aggregate(areq).to_lite3_buffer(partial);
     }
 
     // Default: "scan" (+ optional projection lens)
@@ -669,21 +865,21 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
     sreq.predicate = std::move(pred);
     sreq.ctx = ctx_view;
 
-    const auto ltype = req_env.get_type_noexcept(0, "lens_ast"_hk);
-    if (ltype == lite3cpp::Type::Bytes) {
-        if (auto bytes = req_env.try_get_bytes(0, "lens_ast"_hk)) {
-            auto buf = lite3cpp::Buffer::from_view(
-                reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size());
-            auto res = CompiledLens::compile_lite3(buf);
-            if (!res.ok()) return make_err("lens_compile_failed");
-            sreq.projection_lens = std::move(res.value());
-        }
-    } else if (ltype == lite3cpp::Type::String) {
-        if (auto jstr = req_env.try_get_str(0, "lens_ast"_hk)) {
-            auto res = CompiledLens::compile_json(*jstr);
-            if (!res.ok()) return make_err("lens_compile_failed");
-            sreq.projection_lens = std::move(res.value());
-        }
+    const auto lval = req_env.try_get_value(0, "lens_ast"_hk);
+    if (lval.type == lite3cpp::Type::Bytes) {
+        auto res = compile_lens_cached(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(lval.bytes.data()),
+                                     lval.bytes.size()),
+            /*is_binary_lite3=*/true);
+        if (!res.ok()) return make_err("lens_compile_failed");
+        sreq.projection_lens = std::move(res.value());
+    } else if (lval.type == lite3cpp::Type::String) {
+        auto res = compile_lens_cached(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(lval.str.data()),
+                                     lval.str.size()),
+            /*is_binary_lite3=*/false);
+        if (!res.ok()) return make_err("lens_compile_failed");
+        sreq.projection_lens = std::move(res.value());
     }
 
     return engine.pushdown_scan(sreq).to_lite3_buffer();

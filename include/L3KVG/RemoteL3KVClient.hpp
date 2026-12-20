@@ -134,6 +134,21 @@ public:
         std::span<const GraphReadOp> ops,
         uint32_t principal_id = l3kv::INTERNAL_UID);
 
+    /// Sends opcode "T" (atomic server-side Dendron Lite3 lens transform) for `key`.
+    /// `lens_ast_bytes` may be a binary Lite3 AST or JSON AST payload.
+    virtual lite3cpp::Buffer transform_remote(
+        lite3::NodeID owner_id,
+        std::string_view key,
+        std::span<const uint8_t> lens_ast_bytes,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
+
+    /// Sends opcode "PUSHDOWN" (zero-copy Dendron shard scan or grouped aggregation).
+    /// `request_envelope` is a binary Lite3 pushdown request buffer.
+    virtual lite3cpp::Buffer pushdown_remote(
+        lite3::NodeID owner_id,
+        lite3cpp::BufferView request_envelope,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
+
     // Asynchronous RPC wrappers
     std::future<std::vector<uint64_t>> get_neighbors_async(
         lite3::NodeID owner_id,
@@ -268,6 +283,17 @@ public:
         uint32_t principal_id = l3kv::INTERNAL_UID);
 
     std::future<bool> ping_peer(lite3::NodeID node_id);
+
+    std::future<lite3cpp::Buffer> transform_remote_async(
+        lite3::NodeID owner_id,
+        const std::string& key,
+        std::vector<uint8_t> lens_ast_bytes,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
+
+    std::future<lite3cpp::Buffer> pushdown_remote_async(
+        lite3::NodeID owner_id,
+        lite3cpp::Buffer request_envelope,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
 
     // Circuit Breaker API
     CircuitState get_circuit_state(lite3::NodeID node_id);

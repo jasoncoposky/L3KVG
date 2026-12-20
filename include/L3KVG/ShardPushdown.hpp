@@ -186,14 +186,41 @@ struct AggMetricValue {
 struct ShardAggResult {
     /// group_key -> (metric_name -> aggregated double value)
     std::map<std::string, std::map<std::string, double>> groups;
+    /// group_key -> (metric_name -> partial accumulator `{count, sum, min, max, has_value}`)
+    std::map<std::string, std::map<std::string, AggMetricValue>> partial_groups;
     uint64_t records_scanned = 0;
     uint64_t records_matched = 0;
     uint64_t shards_visited = 0;
 
-    /// Packs `{records_scanned, records_matched, shards_visited, groups: {group_key: {metric: val}}}`
-    /// into a binary Lite3 buffer for zero-copy wire transport.
-    [[nodiscard]] lite3cpp::Buffer to_lite3_buffer() const;
+    /// Packs `{records_scanned, records_matched, shards_visited, groups: ...}` into a binary Lite3 buffer.
+    /// When `partial == false` (default), emits finalized scalar doubles per metric.
+    /// When `partial == true`, emits `{partial: true}` and `{count, sum, min, max, has_value}` per
+    /// metric so a federated coordinator can losslessly merge `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` across peers.
+    [[nodiscard]] lite3cpp::Buffer to_lite3_buffer(bool partial = false) const;
+
+    /// Merges multiple `partial == true` Lite3 wire buffers into a finalized `ShardAggResult`.
+    [[nodiscard]] static bool merge_partial_buffers(
+        std::span<const lite3cpp::BufferView> partials,
+        const std::vector<AggMetricSpec>& metrics,
+        ShardAggResult& out);
 };
+
+struct CompiledAstCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t predicate_entries = 0;
+    size_t lens_entries = 0;
+};
+
+/// Bounded, thread-safe compiled AST cache keyed by `(is_binary, schema_fingerprint, payload_bytes)`.
+[[nodiscard]] dendron::Result<std::shared_ptr<const CompiledShardPredicate>>
+compile_shard_predicate_cached(std::span<const uint8_t> ast_bytes, bool is_binary_lite3);
+
+[[nodiscard]] dendron::Result<std::shared_ptr<const dendron::CompiledLens>>
+compile_lens_cached(std::span<const uint8_t> ast_bytes, bool is_binary_lite3);
+
+[[nodiscard]] CompiledAstCacheStats compiled_ast_cache_stats() noexcept;
+void clear_compiled_ast_cache() noexcept;
 
 /// Executes a mobile binary Lite3 PUSHDOWN envelope (scan+filter+lens OR grouped aggregation)
 /// against `engine`, returning the binary Lite3 response buffer.

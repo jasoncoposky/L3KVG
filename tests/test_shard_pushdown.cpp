@@ -481,4 +481,123 @@ TEST(L3KVGShardPushdown, ThroughputBenchmarkPushdownVsNaiveScan) {
                 pushdown_ms > 0.0 ? (naive_ms / pushdown_ms) : 0.0);
 }
 
+TEST(L3KVGShardPushdown, CompiledAstCacheReuseOnWirePushdown) {
+    ScopedTempDir tmp("ast_cache");
+    Engine engine(tmp.path.string());
+
+    auto rec = make_record("alpha", "active", "us-east", 2500);
+    engine.get_store()->put(
+        "item:1",
+        std::string(reinterpret_cast<const char*>(rec.data()), rec.size()),
+        l3kv::INTERNAL_UID);
+
+    auto schema = default_lens_schema();
+    lite3cpp::Buffer pred_bin(512);
+    ASSERT_TRUE(encode_lite3(build_active_and_min_size_predicate(*schema), *schema, pred_bin).ok());
+    lite3cpp::Buffer lens_bin(512);
+    ASSERT_TRUE(encode_lite3(build_slim_projection_lens(*schema), *schema, lens_bin).ok());
+
+    lite3cpp::Buffer ctx(64);
+    ctx.init_object();
+    ctx.set_i64(0, "min_size"_hk, 100);
+
+    lite3cpp::Buffer env(2048);
+    env.init_object();
+    env.set_str(0, "mode"_hk, "scan");
+    env.set_str(0, "prefix"_hk, "item:");
+    env.set_i64(0, "limit"_hk, 10);
+    env.set_bytes(0, "predicate_ast"_hk, std::as_bytes(std::span(pred_bin.data(), pred_bin.size())));
+    env.set_bytes(0, "lens_ast"_hk, std::as_bytes(std::span(lens_bin.data(), lens_bin.size())));
+    env.set_bytes(0, "ctx"_hk, std::as_bytes(std::span(ctx.data(), ctx.size())));
+
+    clear_compiled_ast_cache();
+    auto r1 = execute_wire_pushdown(engine, env.view());
+    EXPECT_EQ(r1.try_get_i64(0, "records_matched"_hk), 1);
+    const auto st1 = compiled_ast_cache_stats();
+    EXPECT_EQ(st1.misses, 2u);
+    EXPECT_EQ(st1.hits, 0u);
+    EXPECT_EQ(st1.predicate_entries, 1u);
+    EXPECT_EQ(st1.lens_entries, 1u);
+
+    auto r2 = execute_wire_pushdown(engine, env.view());
+    EXPECT_EQ(r2.try_get_i64(0, "records_matched"_hk), 1);
+    const auto st2 = compiled_ast_cache_stats();
+    EXPECT_EQ(st2.misses, 2u);
+    EXPECT_EQ(st2.hits, 2u);
+}
+
+TEST(L3KVGShardPushdown, PartialAggregationWireAndFederatedMerge) {
+    ScopedTempDir tmp_a("partial_a");
+    ScopedTempDir tmp_b("partial_b");
+    Engine peer_a(tmp_a.path.string());
+    Engine peer_b(tmp_b.path.string());
+
+    // Skewed counts across peers so naive avg-of-avgs would be wrong:
+    // Peer A ("us-east"): 2 active records with sizes 10, 30 (sum=40, avg=20, min=10, max=30)
+    // Peer B ("us-east"): 6 active records with sizes 100, 200, 300, 400, 500, 600 (sum=2100, avg=350)
+    // Exact global ("us-east"): count=8, sum=2140, avg=267.5, min=10, max=600
+    for (int i = 0; i < 2; ++i) {
+        auto buf = make_record("a_" + std::to_string(i), "active", "us-east", 10 + i * 20);
+        peer_a.get_store()->put("fed:a:" + std::to_string(i),
+                                std::string(reinterpret_cast<const char*>(buf.data()), buf.size()),
+                                l3kv::INTERNAL_UID);
+    }
+    for (int i = 1; i <= 6; ++i) {
+        auto buf = make_record("b_" + std::to_string(i), "active", "us-east", i * 100);
+        peer_b.get_store()->put("fed:b:" + std::to_string(i),
+                                std::string(reinterpret_cast<const char*>(buf.data()), buf.size()),
+                                l3kv::INTERNAL_UID);
+    }
+
+    auto make_partial_req = []() {
+        lite3cpp::Buffer req(512);
+        req.init_object();
+        req.set_str(0, "mode"_hk, "aggregate");
+        req.set_str(0, "prefix"_hk, "fed:");
+        req.set_str(0, "group_by"_hk, "meta.region");
+        req.set_bool(0, "partial"_hk, true);
+        size_t marr = req.set_arr(0, "metrics"_hk);
+        auto add_m = [&](const char* name, const char* kind, const char* path) {
+            size_t m = req.arr_append_obj(marr);
+            req.set_str(m, "name"_hk, name);
+            req.set_str(m, "kind"_hk, kind);
+            req.set_str(m, "path"_hk, path);
+        };
+        add_m("cnt", "count", "");
+        add_m("total", "sum", "size");
+        add_m("avg_sz", "avg", "size");
+        add_m("min_sz", "min", "size");
+        add_m("max_sz", "max", "size");
+        return req;
+    };
+
+    lite3cpp::Buffer req = make_partial_req();
+    lite3cpp::Buffer resp_a = execute_wire_pushdown(peer_a, req.view());
+    lite3cpp::Buffer resp_b = execute_wire_pushdown(peer_b, req.view());
+
+    EXPECT_TRUE(resp_a.try_get_bool(0, "partial"_hk).value_or(false));
+    EXPECT_TRUE(resp_b.try_get_bool(0, "partial"_hk).value_or(false));
+
+    std::vector<AggMetricSpec> specs = {
+        {"cnt", AggKind::Count, ""},
+        {"total", AggKind::Sum, "size"},
+        {"avg_sz", AggKind::Avg, "size"},
+        {"min_sz", AggKind::Min, "size"},
+        {"max_sz", AggKind::Max, "size"},
+    };
+    const std::array<lite3cpp::BufferView, 2> views = {resp_a.view(), resp_b.view()};
+    ShardAggResult merged;
+    ASSERT_TRUE(ShardAggResult::merge_partial_buffers(views, specs, merged));
+
+    EXPECT_EQ(merged.records_scanned, 8u);
+    EXPECT_EQ(merged.records_matched, 8u);
+    ASSERT_EQ(merged.groups.count("us-east"), 1u);
+    const auto& g = merged.groups.at("us-east");
+    EXPECT_DOUBLE_EQ(g.at("cnt"), 8.0);
+    EXPECT_DOUBLE_EQ(g.at("total"), 2140.0);
+    EXPECT_DOUBLE_EQ(g.at("avg_sz"), 267.5);
+    EXPECT_DOUBLE_EQ(g.at("min_sz"), 10.0);
+    EXPECT_DOUBLE_EQ(g.at("max_sz"), 600.0);
+}
+
 }  // namespace

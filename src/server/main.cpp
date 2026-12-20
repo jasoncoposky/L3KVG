@@ -307,13 +307,11 @@ static void process_request(
             }
 
             const uint8_t* lptr = static_cast<const uint8_t*>(lens_msg.data());
-            dendron::Result<std::shared_ptr<const dendron::CompiledLens>> compiled =
+            const bool is_binary_lite3 =
                 (lens_msg.size() >= sizeof(lite3cpp::PackedNodeLayout) &&
-                 (lptr[0] == 0x06 || lptr[0] == 0x07))
-                    ? dendron::CompiledLens::compile_lite3(
-                          lite3cpp::Buffer::from_view(lptr, lens_msg.size()))
-                    : dendron::CompiledLens::compile_json(
-                          std::string_view(reinterpret_cast<const char*>(lptr), lens_msg.size()));
+                 (lptr[0] == 0x06 || lptr[0] == 0x07));
+            auto compiled = l3kvg::compile_lens_cached(
+                std::span<const uint8_t>(lptr, lens_msg.size()), is_binary_lite3);
             if (!compiled.ok()) {
                 send_reply(sock, identity, "ERR_LENS", 8);
                 return;
