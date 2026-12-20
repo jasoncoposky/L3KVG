@@ -20,6 +20,7 @@ Evaluated across 100,000 nodes, 1,000,000 neighbor traversals, and 10,000 multi-
 | **SIMD Predicate Filter (AVX2)** | **489.2 ns / 1,000 edges** | < 2,000 ns / 1k edges | **4.1x faster than SLA** |
 | **Chained 4KB Page Traversal** | **439.8 ns across 600 edges** | < 1,500 ns | **3.4x faster than SLA** |
 | **Complex Branching Join (`OBJ_STAT`)** | **6.70 µs** | < 20.00 µs | **14.5x speedup** (vs 97.3 µs baseline) |
+| **8-Shard Dendron Aggregation Pushdown (`test_shard_pushdown`)** | **3.23 ms / 40k recs (12.38 M rec/s)** | > 10 M rec/s | **13.8x speedup** (vs 44.69 ms naive scan) |
 
 - **`bench_engine_core` (10k nodes):** `189,731 nodes/sec` put (`52.71 ms`), `0.515 µs` get (`5.15 ms`).
 - **`bench_l3kvg` (10k nodes/edges):** `55,385–60,735 ops/sec` concurrent atomic `add_edge` (100 threads), `0.350 µs` 50-fanout traversal (`[SUCCESS] SRE Metrics Achieved!`).
@@ -91,6 +92,9 @@ flowchart LR
    - Recovers from crashes at multi-gigabyte/sec speeds by reading sequentially in 64KB chunks directly into the `AdjacencyStore`.
 6. **Dual Database Path Handling:**
    - Seamlessly operates whether `db_path` is configured as a dedicated directory (creating `kv.wal`, `edges.wal`, `labels.dict`) or as an existing monolithic file (e.g. `/var/lib/irods/l3kvg_db`, `.edges.wal`, `.labels.dict`).
+7. **Dendron Zero-Copy Lenses & Storage-Shard Pushdown (`project_dendron`):**
+   - **Zero-Copy Data Lenses (`dendron_lens_lite3`):** Server-side query projection & redaction (`Query::with_lens*`, `Query::execute_projected_to_buffer`), atomic in-place record migration (`Engine::transform_blob`), and remote binary `TRANSFORM` opcode in `l3kvg_server`.
+   - **Storage-Shard Predicate & Aggregation Pushdown (`include/L3KVG/ShardPushdown.hpp`):** Compiles `schema_fingerprint`-validated `CompiledShardPredicate`s to `dendron::BytecodeVM` (**0 hot-path allocations**), executing parallel 8-shard (or single-shard `{routing}`-tagged) zero-copy `Engine::pushdown_scan` (+ optional lens projection) and grouped/global `Engine::pushdown_aggregate` (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX`) directly over `L3KV`'s `visit_shard_prefix_views` at **12.38 M rec/s** (**13.8x speedup** vs naive `scan_kv_prefix`), plus `Query::with_predicate*` / `Query::resume` and the remote binary `PUSHDOWN` opcode in `l3kvg_server`.
 
 ---
 

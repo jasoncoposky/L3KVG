@@ -335,6 +335,23 @@ static void process_request(
         return;
     }
 
+    if (opcode == "PUSHDOWN") {
+        if (data_idx + 1 > recv_msgs.size()) {
+            send_reply(sock, identity, "ERR", 3);
+            return;
+        }
+        try {
+            const auto& env_msg = recv_msgs[data_idx];
+            const lite3cpp::BufferView env_view(
+                static_cast<const uint8_t*>(env_msg.data()), env_msg.size());
+            lite3cpp::Buffer resp = l3kvg::execute_wire_pushdown(*engine, env_view, principal_id);
+            send_reply(sock, identity, resp.data(), resp.size());
+        } catch (...) {
+            send_reply(sock, identity, "ERR", 3);
+        }
+        return;
+    }
+
     if (opcode == "R") {
         if (data_idx + 2 > recv_msgs.size()) {
             lite3cpp::Buffer empty_buf;

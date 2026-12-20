@@ -20,6 +20,7 @@
 #include "L3KVG/HLC.hpp"
 #include "L3KVG/LabelRegistry.hpp"
 #include "dendron/lens_lite3.hpp"
+#include "L3KVG/ShardPushdown.hpp"
 #include "L3KVG/AdjacencyStore.hpp"
 #include "L3KVG/BinaryEdgeWAL.hpp"
 #include "L3KVG/PropertyIndex.hpp"
@@ -136,6 +137,14 @@ public:
                                     lite3cpp::Buffer& out,
                                     uint32_t principal_id = INTERNAL_UID,
                                     lite3cpp::BufferView lens_ctx = {});
+
+  /// Executes a Dendron BytecodeVM predicate (+ optional `lite3.lens@1` projection)
+  /// directly across local L3KV storage shards over zero-copy `BufferView`s.
+  [[nodiscard]] ShardScanResult pushdown_scan(const ShardScanRequest& req);
+
+  /// Executes a Dendron BytecodeVM predicate + grouped/global aggregation
+  /// directly across local L3KV storage shards in parallel without materializing records.
+  [[nodiscard]] ShardAggResult pushdown_aggregate(const ShardAggRequest& req);
 
 private:
   struct CacheShard {

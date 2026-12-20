@@ -37,6 +37,7 @@ add_library(l3kvg_engine STATIC
     src/SIMDFilter.cpp
     src/BinaryEdgeWAL.cpp
     src/PropertyIndex.cpp
+    src/ShardPushdown.cpp
 )
 
 include(CheckCXXCompilerFlag)
@@ -126,6 +127,10 @@ target_link_libraries(test_federation_resolver PRIVATE l3kvg_engine gtest_main T
 add_executable(test_dendron_lens tests/test_dendron_lens.cpp)
 target_link_libraries(test_dendron_lens PRIVATE l3kvg_engine gtest_main Threads::Threads)
 add_test(NAME test_dendron_lens COMMAND test_dendron_lens)
+
+add_executable(test_shard_pushdown tests/test_shard_pushdown.cpp)
+target_link_libraries(test_shard_pushdown PRIVATE l3kvg_engine gtest_main Threads::Threads)
+add_test(NAME test_shard_pushdown COMMAND test_shard_pushdown)
 
 add_executable(test_remote_client tests/test_remote_client.cpp)
 target_link_libraries(test_remote_client PRIVATE l3kvg_engine gtest_main Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)

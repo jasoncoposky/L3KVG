@@ -1626,6 +1626,47 @@ std::vector<ResultRow> Query::execute() {
       }
   }
 
+  if (predicate_compile_failed_) {
+      return {};
+  }
+  if (predicate_ && !results.empty()) {
+      const std::string_view eff_pred_alias =
+          !predicate_target_alias_.empty() ? std::string_view(predicate_target_alias_)
+                                           : std::string_view(root_alias_);
+      size_t pred_target_idx = 0;
+      if (!eff_pred_alias.empty() && eff_pred_alias != root_alias_) {
+          size_t idx = 1;
+          for (const auto& step : steps_) {
+              const std::string_view step_target = std::visit(
+                  [](const auto& s) -> std::string_view { return s.target_alias; }, step);
+              if (step_target == eff_pred_alias) {
+                  pred_target_idx = idx;
+                  break;
+              }
+              ++idx;
+          }
+      }
+
+      lite3cpp::Buffer principal_ctx_buf(64);
+      principal_ctx_buf.init_object();
+      principal_ctx_buf.set_i64(0, "principal_id"_hk, static_cast<int64_t>(principal_id_));
+      const lite3cpp::BufferView pctx_view = principal_ctx_buf.view();
+
+      dendron::EvalFrame frame;
+      std::vector<ResultRow> filtered;
+      filtered.reserve(results.size());
+      for (auto& row : results) {
+          if (row.nodes.empty()) continue;
+          const std::shared_ptr<Node>& target_node =
+              (pred_target_idx < row.nodes.size()) ? row.nodes[pred_target_idx] : row.nodes.back();
+          if (!target_node) continue;
+          if (predicate_->matches(target_node->payload_view(), frame, pctx_view)) {
+              filtered.push_back(std::move(row));
+          }
+      }
+      results = std::move(filtered);
+  }
+
   if (has_agg || !groups_.empty()) {
       results = apply_group_by_and_aggregations(
           std::move(results), invariant_proj_names, idx_names, has_agg, should_populate_fields);
@@ -1695,6 +1736,42 @@ lite3cpp::Buffer Query::execute_to_flat_buffer() {
     flat_rows_ = prev_flat;
     populate_fields_ = prev_pop;
     return serialize_flat_results(rows);
+}
+
+Query &Query::with_predicate(std::shared_ptr<const CompiledShardPredicate> pred,
+                             std::string_view target_alias) {
+    predicate_ = std::move(pred);
+    predicate_target_alias_.assign(target_alias.data(), target_alias.size());
+    predicate_compile_failed_ = (predicate_ == nullptr);
+    return *this;
+}
+
+Query &Query::with_predicate_json(std::string_view pred_json,
+                                  std::string_view target_alias) {
+    auto res = CompiledShardPredicate::compile_json(pred_json);
+    if (res.ok()) {
+        predicate_ = std::move(res.value());
+        predicate_compile_failed_ = false;
+    } else {
+        predicate_.reset();
+        predicate_compile_failed_ = true;
+    }
+    predicate_target_alias_.assign(target_alias.data(), target_alias.size());
+    return *this;
+}
+
+Query &Query::with_predicate_lite3(const lite3cpp::Buffer& pred_ast_buf,
+                                   std::string_view target_alias) {
+    auto res = CompiledShardPredicate::compile_lite3(pred_ast_buf);
+    if (res.ok()) {
+        predicate_ = std::move(res.value());
+        predicate_compile_failed_ = false;
+    } else {
+        predicate_.reset();
+        predicate_compile_failed_ = true;
+    }
+    predicate_target_alias_.assign(target_alias.data(), target_alias.size());
+    return *this;
 }
 
 Query &Query::with_lens(std::shared_ptr<const dendron::CompiledLens> lens,
@@ -1915,6 +1992,17 @@ Query &Query::resume(const std::vector<uint64_t>& starting_nodes, const lite3cpp
     }
     if (auto filters_ofs = bv.try_get_arr(0, "filters"_hk)) {
         parse_filter_nodes(query_buf, *filters_ofs, root_filters_);
+    }
+
+    if (auto pt = root.try_get(l3std::field<"predicate_target_alias", std::string_view>{})) {
+        predicate_target_alias_.assign(pt->data(), pt->size());
+    }
+    if (auto pred_bytes = bv.try_get_bytes(0, "predicate_ast"_hk)) {
+        auto ast_buf = lite3cpp::Buffer::from_view(
+            reinterpret_cast<const uint8_t*>(pred_bytes->data()), pred_bytes->size());
+        with_predicate_lite3(ast_buf, predicate_target_alias_);
+    } else if (auto pred_json = bv.try_get_str(0, "predicate_ast"_hk)) {
+        with_predicate_json(*pred_json, predicate_target_alias_);
     }
 
     if (auto lt = root.try_get(l3std::field<"lens_target_alias", std::string_view>{})) {
