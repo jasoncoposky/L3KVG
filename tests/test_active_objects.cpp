@@ -1069,6 +1069,24 @@ TEST(L3KVGActiveObjects, ShardPushdownPredicateAndAggregationOverActiveComputedP
     auto locked_ofs = wire_resp.try_get_obj(*g_ofs, "locked"_hk);
     ASSERT_TRUE(locked_ofs.has_value());
     EXPECT_DOUBLE_EQ(wire_resp.try_get_f64(*locked_ofs, "total_rem"_hk).value_or(-1.0), 10500.0);
+
+    // 5. Fail-closed: computed property group_by or metric without active_type returns empty result
+    ShardAggRequest missing_type_group;
+    missing_type_group.prefix = "branches:";
+    missing_type_group.group_by_property = "lock_state";
+    missing_type_group.metrics.push_back(AggMetricSpec{"cnt", AggKind::Count, "", ""});
+    auto r_no_type_group = engine.pushdown_aggregate(missing_type_group);
+    EXPECT_TRUE(r_no_type_group.groups.empty());
+    EXPECT_EQ(r_no_type_group.records_scanned, 0u);
+    EXPECT_EQ(r_no_type_group.records_matched, 0u);
+
+    ShardAggRequest missing_type_metric;
+    missing_type_metric.prefix = "branches:";
+    missing_type_metric.metrics.push_back(AggMetricSpec{"total_rem", AggKind::Sum, "", "remaining_us"});
+    auto r_no_type_metric = engine.pushdown_aggregate(missing_type_metric);
+    EXPECT_TRUE(r_no_type_metric.groups.empty());
+    EXPECT_EQ(r_no_type_metric.records_scanned, 0u);
+    EXPECT_EQ(r_no_type_metric.records_matched, 0u);
 }
 
 TEST(L3KVGActiveObjects, WireActiveCallPutInvokeAndSelfCarryingEnvelope) {

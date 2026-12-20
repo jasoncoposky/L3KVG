@@ -629,6 +629,19 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
         return result;
     }
 
+    bool needs_active_type = !req.group_by_property.empty();
+    if (!needs_active_type) {
+        for (const auto& m : req.metrics) {
+            if (!m.property_name.empty()) {
+                needs_active_type = true;
+                break;
+            }
+        }
+    }
+    if (needs_active_type && !req.active_type) {
+        return result;
+    }
+
     const CompiledFieldPath group_path = CompiledFieldPath::parse(req.group_by_path);
     std::vector<CompiledFieldPath> metric_paths;
     metric_paths.reserve(req.metrics.size());
@@ -648,7 +661,7 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
     };
 
     const size_t n_metrics = req.metrics.size();
-    const bool use_prop_group_by = req.active_type && !req.group_by_property.empty();
+    const bool use_prop_group_by = !req.group_by_property.empty();
     const bool has_group_by = use_prop_group_by || !group_path.empty();
 
     auto run_shard = [&](size_t shard_idx) -> LocalAgg {
@@ -691,7 +704,7 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
                 for (size_t mi = 0; mi < n_metrics; ++mi) {
                     const auto& spec = req.metrics[mi];
                     auto& acc = (*target_acc)[mi];
-                    if (!spec.property_name.empty() && req.active_type) {
+                    if (!spec.property_name.empty()) {
                         const ExecResult pr = req.active_type->eval_property(
                             view, spec.property_name, frame, req.ctx);
                         if (pr.ok()) {
