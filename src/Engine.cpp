@@ -237,19 +237,26 @@ dendron::ActiveValidationResult maybe_migrate_old_view(
 
     std::string old_ver;
     try {
-        if (auto type_tag = old_view.try_get_str(0, kHkType); type_tag.has_value()) {
-            const size_t at = type_tag->find('@');
-            if (at != std::string_view::npos && at > 0 && at + 1 < type_tag->size()) {
-                const std::string_view tag_name = type_tag->substr(0, at);
-                const std::string_view tag_ver = type_tag->substr(at + 1);
-                if (tag_name == target_type.name() && tag_ver != target_type.version()) {
-                    old_ver.assign(tag_ver.data(), tag_ver.size());
-                }
+        if (auto fp_opt = old_view.try_get_i64(0, kHkFp); fp_opt.has_value()) {
+            const uint64_t fp = static_cast<uint64_t>(*fp_opt);
+            if (fp == target_type.type_fingerprint()) {
+                return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
             }
-        } else if (auto fp_opt = old_view.try_get_i64(0, kHkFp); fp_opt.has_value()) {
-            if (auto fp_type = registry.find_by_fingerprint(static_cast<uint64_t>(*fp_opt))) {
+            if (auto fp_type = registry.find_by_fingerprint(fp)) {
                 if (fp_type->name() == target_type.name() && fp_type->version() != target_type.version()) {
                     old_ver = fp_type->version();
+                }
+            }
+        }
+        if (old_ver.empty()) {
+            if (auto type_tag = old_view.try_get_str(0, kHkType); type_tag.has_value()) {
+                const size_t at = type_tag->find('@');
+                if (at != std::string_view::npos && at > 0 && at + 1 < type_tag->size()) {
+                    const std::string_view tag_name = type_tag->substr(0, at);
+                    const std::string_view tag_ver = type_tag->substr(at + 1);
+                    if (tag_name == target_type.name() && tag_ver != target_type.version()) {
+                        old_ver.assign(tag_ver.data(), tag_ver.size());
+                    }
                 }
             }
         }
@@ -646,9 +653,12 @@ void Engine::put_node(uint64_t id, std::string payload) {
                   throw std::runtime_error("ActiveType validation failed for key " + key +
                                            " (" + vr.check_name + "): " + vr.detail);
               }
-              auto existing_blob = store_->get_blob(key);
-              if (existing_blob && existing_blob->view().size() >= sizeof(lite3cpp::PackedNodeLayout)) {
+              auto existing_blob = store_->get_blob(key, INTERNAL_UID);
+              if (existing_blob) {
                   auto bv = existing_blob->view();
+                  if (bv.size() < sizeof(lite3cpp::PackedNodeLayout)) {
+                      throw std::runtime_error("Existing stored blob is malformed or truncated for key " + key);
+                  }
                   lite3cpp::BufferView old_view(bv.data(), bv.size());
                   lite3cpp::Buffer migrated_buf;
                   lite3cpp::BufferView cur_old_view;
@@ -1469,7 +1479,12 @@ bool Engine::transform_blob(std::string_view key,
 
     std::string key_str(key.data(), key.size());
     std::string out_str(reinterpret_cast<const char*>(out.data()), out.size());
-    store_->put(key_str, std::move(out_str), principal_id);
+    try {
+        store_->put(key_str, std::move(out_str), principal_id);
+    } catch (...) {
+        out.clear();
+        return false;
+    }
 
     if (node_id.has_value()) {
         invalidate_node_cache(*node_id);
@@ -1552,6 +1567,18 @@ dendron::ActiveValidationResult Engine::put_active(
         };
     }
 
+    if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
+        const auto perm = store_->credentials().check_permission(principal_id, key);
+        if (!(perm & l3kv::Permission::WRITE) && !(perm & l3kv::Permission::ADMIN)) {
+            return dendron::ActiveValidationResult{
+                false,
+                dendron::ErrorCode::DomainValidationFailed,
+                {},
+                "Unauthorized: Access Denied for key " + std::string(key),
+            };
+        }
+    }
+
     const auto node_id = parse_node_key_id(key);
     const size_t stripe = key_rmw_stripe(key, node_id, node_rmw_locks_.size());
     std::lock_guard<std::mutex> lock(node_rmw_locks_[stripe]);
@@ -1573,9 +1600,17 @@ dendron::ActiveValidationResult Engine::put_active(
     }
 
     try {
-        auto existing_blob = store_->get_blob(key, principal_id);
-        if (existing_blob && existing_blob->view().size() >= sizeof(lite3cpp::PackedNodeLayout)) {
+        auto existing_blob = store_->get_blob(key, INTERNAL_UID);
+        if (existing_blob) {
             auto bv = existing_blob->view();
+            if (bv.size() < sizeof(lite3cpp::PackedNodeLayout)) {
+                return dendron::ActiveValidationResult{
+                    false,
+                    dendron::ErrorCode::WireDecodeError,
+                    {},
+                    "Existing stored blob is malformed or truncated",
+                };
+            }
             lite3cpp::BufferView old_view(bv.data(), bv.size());
             lite3cpp::Buffer migrated_buf;
             lite3cpp::BufferView cur_old_view;
@@ -1623,6 +1658,21 @@ dendron::ActiveValidationResult Engine::invoke_active_method(
             std::string(method_name),
             "key is empty or store is unavailable",
         };
+    }
+
+    if (principal_id != INTERNAL_UID && principal_id != ADMIN_UID) {
+        const auto perm = store_->credentials().check_permission(principal_id, key);
+        const bool can_read = (perm & l3kv::Permission::READ) || (perm & l3kv::Permission::ADMIN);
+        const bool can_write = (perm & l3kv::Permission::WRITE) || (perm & l3kv::Permission::ADMIN);
+        if (!can_read || !can_write) {
+            out.clear();
+            return dendron::ActiveValidationResult{
+                false,
+                dendron::ErrorCode::DomainValidationFailed,
+                std::string(method_name),
+                "Unauthorized: Access Denied for key " + std::string(key),
+            };
+        }
     }
 
     const auto node_id = parse_node_key_id(key);

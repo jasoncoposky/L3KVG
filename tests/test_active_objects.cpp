@@ -656,4 +656,214 @@ TEST(L3KVGActiveObjects, ConcurrentStripedLockTransitions) {
     EXPECT_EQ(read_stored_i64(engine, "counters:shared", "count"_hk), kThreads * kItersPerThread);
 }
 
+TEST(L3KVGActiveObjects, AclEnforcementAndWriteOnlyPrincipalCannotBypassGuards) {
+    ScopedTempDir tmp("acl");
+    Engine engine(tmp.path.string());
+
+    auto lock_type = compile_lock_type();
+    engine.bind_active_type_prefix("locks:", lock_type);
+
+    constexpr uint32_t kWriteOnly = 1001;
+    constexpr uint32_t kReadOnly = 1002;
+    constexpr uint32_t kNoAccess = 1003;
+    constexpr uint32_t kReadWrite = 1004;
+
+    auto& creds = engine.get_store()->credentials();
+    creds.set_acl(kWriteOnly, "locks:", l3kv::Permission::WRITE);
+    creds.set_acl(kReadOnly, "locks:", l3kv::Permission::READ);
+    creds.set_acl(kReadWrite, "locks:", l3kv::Permission::READ | l3kv::Permission::WRITE);
+
+    lite3cpp::Buffer init_buf(128);
+    init_buf.init_object();
+    init_buf.set_i64(0, "worm"_hk, 100);
+    ASSERT_TRUE(engine.put_active("locks:sec", init_buf.view()).ok);
+
+    // Write-only principal attempting to shorten 100 -> 50 MUST still be blocked by transition guard
+    lite3cpp::Buffer shorten_buf(128);
+    shorten_buf.init_object();
+    shorten_buf.set_i64(0, "worm"_hk, 50);
+    auto wo_bad = engine.put_active("locks:sec", shorten_buf.view(), nullptr, kWriteOnly);
+    ASSERT_FALSE(wo_bad.ok);
+    EXPECT_EQ(wo_bad.check_name, "worm_monotonic");
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 100);
+
+    // Write-only principal performing a valid transition 100 -> 200 succeeds
+    lite3cpp::Buffer extend_buf(128);
+    extend_buf.init_object();
+    extend_buf.set_i64(0, "worm"_hk, 200);
+    ASSERT_TRUE(engine.put_active("locks:sec", extend_buf.view(), nullptr, kWriteOnly).ok);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 200);
+
+    // Unauthorized and read-only principals fail closed BEFORE evaluating guards (no state leak, no mutation)
+    auto none_res = engine.put_active("locks:sec", shorten_buf.view(), nullptr, kNoAccess);
+    ASSERT_FALSE(none_res.ok);
+    EXPECT_TRUE(none_res.check_name.empty());
+    EXPECT_NE(none_res.detail.find("Unauthorized"), std::string::npos);
+
+    auto ro_put = engine.put_active("locks:sec", shorten_buf.view(), nullptr, kReadOnly);
+    ASSERT_FALSE(ro_put.ok);
+    EXPECT_TRUE(ro_put.check_name.empty());
+    EXPECT_NE(ro_put.detail.find("Unauthorized"), std::string::npos);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 200);
+
+    // invoke_active_method requires READ + WRITE; read-only and write-only both fail closed and clear out
+    lite3cpp::Buffer ctx(128), out(256);
+    ctx.init_object();
+    ctx.set_i64(0, "target"_hk, 250);
+    out.init_object();
+    out.set_i64(0, "stale"_hk, 1);
+
+    auto ro_inv = engine.invoke_active_method("locks:sec", "set_worm", out, nullptr, kReadOnly, ctx.view());
+    ASSERT_FALSE(ro_inv.ok);
+    EXPECT_EQ(out.size(), 0u);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 200);
+
+    out.init_object();
+    out.set_i64(0, "stale"_hk, 1);
+    auto wo_inv = engine.invoke_active_method("locks:sec", "set_worm", out, nullptr, kWriteOnly, ctx.view());
+    ASSERT_FALSE(wo_inv.ok);
+    EXPECT_EQ(out.size(), 0u);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 200);
+
+    // READ+WRITE principal succeeds on invoke_active_method
+    ASSERT_TRUE(engine.invoke_active_method("locks:sec", "set_worm", out, nullptr, kReadWrite, ctx.view()).ok);
+    EXPECT_EQ(out.try_get_i64(0, "worm"_hk), 250);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 250);
+
+    // Read-only principal calling transform_blob fails closed AND clears out when store_->put rejects
+    auto extend_lens = compile_set_worm_lens(300);
+    EXPECT_FALSE(engine.transform_blob("locks:sec", *extend_lens, out, kReadOnly));
+    EXPECT_EQ(out.size(), 0u);
+    EXPECT_EQ(read_stored_i64(engine, "locks:sec", "worm"_hk), 250);
+}
+
+TEST(L3KVGActiveObjects, MigrationEdgeCasesMalformedExistingBlobAndPrefixRebinding) {
+    ScopedTempDir tmp("edges");
+    Engine engine(tmp.path.string());
+
+    auto schema = default_active_schema();
+
+    // Compile demo.Item@1 and demo.Item@2 (with migration from "1"), plus demo.Item@3 (NO migration from "1")
+    ActiveTypeDef v1_def;
+    v1_def.name = "demo.Item";
+    v1_def.version = "1";
+    v1_def.fields.push_back(FieldSpec{"count", kTypeInt64, true, {}, int64_t{0}, {}, {}, {}});
+    auto type_v1 = ActiveType::compile(v1_def).value();
+    ASSERT_TRUE(engine.active_type_registry().register_type(type_v1));
+
+    ActiveTypeDef v2_def = v1_def;
+    v2_def.version = "2";
+    v2_def.fields.push_back(FieldSpec{"tier", kTypeString, true, {"standard", "gold"}, {}, {}, {}, {}});
+    {
+        AstBuilder b;
+        NodeId c_all = make_node(b, *schema, "lite3.lens.copy_all").build();
+        NodeId set_t = make_node(b, *schema, "lite3.lens.set")
+                           .attr("key", Value::from_string("tier"))
+                           .child(make_node(b, *schema, "core.literal.str")
+                                      .attr("value", Value::from_string("standard"))
+                                      .build())
+                           .build();
+        b.add_root(make_node(b, *schema, "core.control.seq").child(c_all).child(set_t).build());
+        v2_def.migrations.emplace_back("1", std::make_shared<AstModule>(b.build_mutable()));
+    }
+    {
+        AstBuilder b;
+        NodeId c_all = make_node(b, *schema, "lite3.lens.copy_all").build();
+        NodeId set_t = make_node(b, *schema, "lite3.lens.set")
+                           .attr("key", Value::from_string("tier"))
+                           .child(make_node(b, *schema, "core.literal.str")
+                                      .attr("value", Value::from_string("gold"))
+                                      .build())
+                           .build();
+        b.add_root(make_node(b, *schema, "core.control.seq").child(c_all).child(set_t).build());
+        v2_def.methods.push_back(ActiveMethodDef{"upgrade", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+    }
+    auto type_v2 = ActiveType::compile(v2_def).value();
+
+    ActiveTypeDef v3_def = v2_def;
+    v3_def.version = "3";
+    v3_def.migrations.clear();  // Intentionally NO migration from "1"
+    auto type_v3 = ActiveType::compile(v3_def).value();
+
+    // 1. "__fp"-only migration (unversioned "__type" + v1 "__fp") triggers lazy v1 -> v2 migration
+    engine.bind_active_type_prefix("fpitems:", type_v2);
+    lite3cpp::Buffer fp_only_v1(256);
+    fp_only_v1.init_object();
+    fp_only_v1.set_str(0, "__type"_hk, "demo.Item");  // Unversioned!
+    fp_only_v1.set_i64(0, "__fp"_hk, static_cast<int64_t>(type_v1->type_fingerprint()));
+    fp_only_v1.set_i64(0, "count"_hk, 7);
+    engine.get_store()->put("fpitems:1",
+                            std::string(reinterpret_cast<const char*>(fp_only_v1.data()), fp_only_v1.size()));
+
+    lite3cpp::Buffer out(256);
+    auto fp_mig_res = engine.invoke_active_method("fpitems:1", "upgrade", out);
+    ASSERT_TRUE(fp_mig_res.ok) << fp_mig_res.check_name << ": " << fp_mig_res.detail;
+    EXPECT_EQ(out.try_get_i64(0, "count"_hk), 7);
+    EXPECT_EQ(out.try_get_str(0, "tier"_hk), "gold");
+    EXPECT_EQ(out.try_get_str(0, "__type"_hk), "demo.Item@2");
+    EXPECT_EQ(out.try_get_i64(0, "__fp"_hk), static_cast<int64_t>(type_v2->type_fingerprint()));
+
+    // 2. Failed lazy migration (v1 -> v3 with no matching migration lens) fails closed
+    engine.bind_active_type_prefix("nomig:", type_v3);
+    lite3cpp::Buffer tagged_v1(256);
+    tagged_v1.init_object();
+    tagged_v1.set_str(0, "__type"_hk, "demo.Item@1");
+    tagged_v1.set_i64(0, "__fp"_hk, static_cast<int64_t>(type_v1->type_fingerprint()));
+    tagged_v1.set_i64(0, "count"_hk, 3);
+    engine.get_store()->put("nomig:1",
+                            std::string(reinterpret_cast<const char*>(tagged_v1.data()), tagged_v1.size()));
+
+    auto nomig_inv = engine.invoke_active_method("nomig:1", "upgrade", out);
+    ASSERT_FALSE(nomig_inv.ok);
+    EXPECT_EQ(nomig_inv.error, ErrorCode::UnknownOp);
+    EXPECT_EQ(out.size(), 0u);
+
+    lite3cpp::Buffer v3_payload(256);
+    v3_payload.init_object();
+    v3_payload.set_i64(0, "count"_hk, 4);
+    v3_payload.set_str(0, "tier"_hk, "gold");
+    auto nomig_put = engine.put_active("nomig:1", v3_payload.view());
+    ASSERT_FALSE(nomig_put.ok);
+    EXPECT_EQ(nomig_put.error, ErrorCode::UnknownOp);
+    EXPECT_EQ(read_stored_i64(engine, "nomig:1", "count"_hk), 3);
+
+    // 3. Live malformed/short existing blob fails closed in put_active and put_node instead of bypassing guards
+    auto lock_type = compile_lock_type();
+    engine.bind_active_type_prefix("locks:", lock_type);
+    engine.bind_active_type_prefix("n:", lock_type);
+
+    engine.get_store()->put("locks:corrupt", std::string("bad"));  // 3 bytes < PackedNodeLayout
+    lite3cpp::Buffer valid_lock(128);
+    valid_lock.init_object();
+    valid_lock.set_i64(0, "worm"_hk, 100);
+    auto corrupt_put = engine.put_active("locks:corrupt", valid_lock.view());
+    ASSERT_FALSE(corrupt_put.ok);
+    EXPECT_EQ(corrupt_put.error, ErrorCode::WireDecodeError);
+    auto raw_corrupt = engine.get_store()->get_blob("locks:corrupt");
+    ASSERT_NE(raw_corrupt, nullptr);
+    EXPECT_EQ(raw_corrupt->view().size(), 3u);
+
+    const std::string corrupt_node_key(KeyBuilder::node_key(777));
+    engine.get_store()->put(corrupt_node_key, std::string("bad"));
+    EXPECT_THROW(
+        engine.put_node(777, std::string(reinterpret_cast<const char*>(valid_lock.data()), valid_lock.size())),
+        std::runtime_error);
+    auto raw_corrupt_node = engine.get_store()->get_blob(corrupt_node_key);
+    ASSERT_NE(raw_corrupt_node, nullptr);
+    EXPECT_EQ(raw_corrupt_node->view().size(), 3u);
+
+    // 4. Re-binding an already-bound prefix replaces cleanly without leaving duplicates
+    engine.bind_active_type_prefix("rebind:", type_v1);
+    ASSERT_NE(engine.resolve_active_type("rebind:x"), nullptr);
+    EXPECT_EQ(engine.resolve_active_type("rebind:x")->qualified_name(), "demo.Item@1");
+
+    engine.bind_active_type_prefix("rebind:", type_v2);
+    ASSERT_NE(engine.resolve_active_type("rebind:x"), nullptr);
+    EXPECT_EQ(engine.resolve_active_type("rebind:x")->qualified_name(), "demo.Item@2");
+
+    EXPECT_TRUE(engine.unbind_active_type_prefix("rebind:"));
+    EXPECT_EQ(engine.resolve_active_type("rebind:x"), nullptr);
+    EXPECT_FALSE(engine.unbind_active_type_prefix("rebind:"));
+}
+
 }  // namespace
