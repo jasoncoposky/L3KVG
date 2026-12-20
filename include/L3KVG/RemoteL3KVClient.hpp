@@ -149,6 +149,13 @@ public:
         lite3cpp::BufferView request_envelope,
         uint32_t principal_id = l3kv::INTERNAL_UID);
 
+    /// Sends opcode "ACTIVE_CALL" (atomic server-side Active Object put/invoke/create).
+    /// `request_envelope` is a binary Lite3 active call request buffer.
+    virtual lite3cpp::Buffer active_call_remote(
+        lite3::NodeID owner_id,
+        lite3cpp::BufferView request_envelope,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
+
     // Asynchronous RPC wrappers
     std::future<std::vector<uint64_t>> get_neighbors_async(
         lite3::NodeID owner_id,
@@ -291,6 +298,11 @@ public:
         uint32_t principal_id = l3kv::INTERNAL_UID);
 
     std::future<lite3cpp::Buffer> pushdown_remote_async(
+        lite3::NodeID owner_id,
+        lite3cpp::Buffer request_envelope,
+        uint32_t principal_id = l3kv::INTERNAL_UID);
+
+    std::future<lite3cpp::Buffer> active_call_remote_async(
         lite3::NodeID owner_id,
         lite3cpp::Buffer request_envelope,
         uint32_t principal_id = l3kv::INTERNAL_UID);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dendron/active_lite3.hpp"
 #include "dendron/ast.hpp"
 #include "dendron/bytecode.hpp"
 #include "dendron/engine.hpp"
@@ -36,17 +37,20 @@ public:
     [[nodiscard]] static dendron::Result<std::shared_ptr<const CompiledShardPredicate>> compile(
         const dendron::AstModule& raw_ast,
         std::shared_ptr<const dendron::Schema> schema = nullptr,
-        dendron::ExecLimits limits = {});
+        dendron::ExecLimits limits = {},
+        const dendron::ActiveType* active_type = nullptr);
 
     [[nodiscard]] static dendron::Result<std::shared_ptr<const CompiledShardPredicate>> compile_json(
         std::string_view json,
         std::shared_ptr<const dendron::Schema> schema = nullptr,
-        dendron::ExecLimits limits = {});
+        dendron::ExecLimits limits = {},
+        const dendron::ActiveType* active_type = nullptr);
 
     [[nodiscard]] static dendron::Result<std::shared_ptr<const CompiledShardPredicate>> compile_lite3(
         const lite3cpp::Buffer& buf,
         std::shared_ptr<const dendron::Schema> schema = nullptr,
-        dendron::ExecLimits limits = {});
+        dendron::ExecLimits limits = {},
+        const dendron::ActiveType* active_type = nullptr);
 
     /// Evaluates the predicate on a zero-copy Lite3 record `BufferView` using a
     /// caller-owned `dendron::EvalFrame` (0 heap allocations on the hot path).
@@ -121,7 +125,8 @@ enum class AggKind : uint8_t {
 struct AggMetricSpec {
     std::string name;
     AggKind kind = AggKind::Count;
-    std::string value_path;  ///< Dotted Lite3 field path (empty for COUNT(*))
+    std::string value_path;     ///< Dotted Lite3 field path (empty for COUNT(*))
+    std::string property_name;  ///< Optional ActiveType computed property name
 };
 
 struct ShardAggRequest {
@@ -133,6 +138,8 @@ struct ShardAggRequest {
     std::vector<AggMetricSpec> metrics;
     lite3cpp::BufferView ctx{};
     bool parallel = true;
+    std::shared_ptr<const dendron::ActiveType> active_type;  ///< Optional ActiveType for computed property evaluation
+    std::string group_by_property;  ///< Optional ActiveType computed property name for grouping
 };
 
 struct AggMetricValue {
@@ -225,6 +232,15 @@ void clear_compiled_ast_cache() noexcept;
 /// Executes a mobile binary Lite3 PUSHDOWN envelope (scan+filter+lens OR grouped aggregation)
 /// against `engine`, returning the binary Lite3 response buffer.
 [[nodiscard]] lite3cpp::Buffer execute_wire_pushdown(
+    Engine& engine,
+    lite3cpp::BufferView request_envelope,
+    uint32_t principal_id = l3kv::INTERNAL_UID);
+
+/// Executes a binary Lite3 ACTIVE_CALL envelope (`op`: `"invoke"` | `"put"` | `"create"`)
+/// against `engine`, unpacking any self-carrying `ActiveEnvelope` into `engine.active_type_registry()`,
+/// returning the resulting object's binary Lite3 buffer on success or
+/// `{"error": "...", "check_name": "...", "detail": "..."}` on failure.
+[[nodiscard]] lite3cpp::Buffer execute_wire_active_call(
     Engine& engine,
     lite3cpp::BufferView request_envelope,
     uint32_t principal_id = l3kv::INTERNAL_UID);

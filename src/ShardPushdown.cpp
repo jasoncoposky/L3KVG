@@ -145,6 +145,72 @@ struct CompiledFieldPath {
     return AggKind::Count;
 }
 
+[[nodiscard]] bool is_valid_lite3_object(lite3cpp::BufferView view) noexcept {
+    if (view.size() < lite3cpp::config::node_size) {
+        return false;
+    }
+    const auto* root_packed =
+        reinterpret_cast<const lite3cpp::PackedNodeLayout*>(view.data());
+    return lite3cpp::NodeView(root_packed).type() == lite3cpp::Type::Object;
+}
+
+[[nodiscard]] std::string_view format_dendron_group_key(const ExecResult& er,
+                                                        std::string& scratch) {
+    if (!er.ok()) {
+        return {};
+    }
+    switch (er.value.type_id()) {
+        case kTypeString:
+            return er.value.as_string_view();
+        case kTypeInt64:
+            scratch = std::to_string(er.value.as_i64());
+            return scratch;
+        case kTypeBool:
+            return er.value.as_bool() ? std::string_view("true") : std::string_view("false");
+        case kTypeFloat64:
+            scratch = std::to_string(er.value.as_f64());
+            return scratch;
+        default:
+            return {};
+    }
+}
+
+[[nodiscard]] std::shared_ptr<const ActiveType> resolve_active_type_spec(
+    const ActiveTypeRegistry& registry,
+    std::string_view type_spec) {
+    if (type_spec.empty()) {
+        return nullptr;
+    }
+    if (type_spec.find('@') != std::string_view::npos) {
+        return registry.find_by_name_version(type_spec);
+    }
+    return registry.find_latest(type_spec);
+}
+
+[[nodiscard]] std::string_view error_code_to_string(ErrorCode code) noexcept {
+    switch (code) {
+        case ErrorCode::Ok: return "ok";
+        case ErrorCode::UnknownOp: return "unknown_type_or_method";
+        case ErrorCode::DomainValidationFailed: return "validation_failed";
+        case ErrorCode::WireDecodeError: return "wire_decode_error";
+        case ErrorCode::TypeMismatch: return "type_mismatch";
+        case ErrorCode::EnumConstraintViolation: return "enum_constraint_violation";
+        case ErrorCode::SchemaFingerprintMismatch: return "schema_fingerprint_mismatch";
+        case ErrorCode::ExecStepLimitExceeded: return "exec_step_limit_exceeded";
+        case ErrorCode::ExecLoopLimitExceeded: return "exec_loop_limit_exceeded";
+        case ErrorCode::MissingHandler: return "missing_handler";
+        default: return "active_call_failed";
+    }
+}
+
+[[nodiscard]] std::string first_diagnostic_message(const std::vector<Diagnostic>& diags,
+                                                   std::string_view fallback) {
+    if (!diags.empty() && !diags.front().message.empty()) {
+        return diags.front().message;
+    }
+    return std::string(fallback);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -154,10 +220,15 @@ struct CompiledFieldPath {
 Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::compile(
     const AstModule& raw_ast,
     std::shared_ptr<const Schema> schema,
-    ExecLimits limits) {
+    ExecLimits limits,
+    const ActiveType* active_type) {
     try {
         if (!schema) {
-            schema = default_lens_schema();
+            if (active_type != nullptr) {
+                schema = active_type->schema() ? active_type->schema() : default_active_schema();
+            } else {
+                schema = default_lens_schema();
+            }
         }
 
         if (raw_ast.schema_fingerprint != 0 &&
@@ -171,11 +242,29 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
             });
         }
 
+        const AstModule* ast_for_pm = &raw_ast;
+        AstModule inlined_ast;
+        if (active_type != nullptr) {
+            std::unordered_map<std::string, std::shared_ptr<const AstModule>> prop_map;
+            const auto& flat_props = active_type->flattened_def().properties;
+            prop_map.reserve(flat_props.size());
+            for (const auto& [pname, past] : flat_props) {
+                prop_map[pname] = past;
+            }
+            auto inlined_res = inline_active_properties(raw_ast, *schema, prop_map);
+            if (!inlined_res.ok()) {
+                return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(
+                    inlined_res.diagnostics());
+            }
+            inlined_ast = std::move(inlined_res.value());
+            ast_for_pm = &inlined_ast;
+        }
+
         PassManager pm;
         pm.add_transform(&constant_fold);
         pm.add_transform(&normalize_in_sets);
         pm.enable_bind_locals(true);
-        auto mod_res = pm.run(raw_ast, *schema);
+        auto mod_res = pm.run(*ast_for_pm, *schema);
         if (!mod_res.ok()) {
             return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(
                 mod_res.diagnostics());
@@ -204,7 +293,7 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
         }
 
         auto engine = std::make_shared<ExecutionEngine>(*schema);
-        bind_lite3_lens_handlers(*engine, *schema);
+        bind_lite3_active_handlers(*engine, *schema);
 
         auto prog_res = compile_bytecode(mod, mod->roots[0], *schema, *engine);
         if (!prog_res.ok()) {
@@ -235,17 +324,22 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
 Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::compile_json(
     std::string_view json,
     std::shared_ptr<const Schema> schema,
-    ExecLimits limits) {
+    ExecLimits limits,
+    const ActiveType* active_type) {
     try {
         if (!schema) {
-            schema = default_lens_schema();
+            if (active_type != nullptr) {
+                schema = active_type->schema() ? active_type->schema() : default_active_schema();
+            } else {
+                schema = default_lens_schema();
+            }
         }
         auto dec = decode_json(json, *schema);
         if (!dec.ok()) {
             return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(
                 dec.diagnostics());
         }
-        return compile(dec.value(), std::move(schema), limits);
+        return compile(dec.value(), std::move(schema), limits, active_type);
     } catch (const std::exception& e) {
         return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(Diagnostic{
             Severity::Error, ErrorCode::WireDecodeError, e.what(), kInvalidNode, {}});
@@ -259,17 +353,22 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
 Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::compile_lite3(
     const lite3cpp::Buffer& buf,
     std::shared_ptr<const Schema> schema,
-    ExecLimits limits) {
+    ExecLimits limits,
+    const ActiveType* active_type) {
     try {
         if (!schema) {
-            schema = default_lens_schema();
+            if (active_type != nullptr) {
+                schema = active_type->schema() ? active_type->schema() : default_active_schema();
+            } else {
+                schema = default_lens_schema();
+            }
         }
         auto dec = decode_lite3(buf, *schema);
         if (!dec.ok()) {
             return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(
                 dec.diagnostics());
         }
-        return compile(dec.value(), std::move(schema), limits);
+        return compile(dec.value(), std::move(schema), limits, active_type);
     } catch (const std::exception& e) {
         return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(Diagnostic{
             Severity::Error, ErrorCode::WireDecodeError, e.what(), kInvalidNode, {}});
@@ -292,8 +391,11 @@ bool CompiledShardPredicate::matches(lite3cpp::BufferView record_view,
         lctx.out = nullptr;
         lctx.ctx = ctx;
 
+        ActiveContext actx{record_view, record_view};
+
         HostContext host;
         host.set(kLensContextHostSlot, &lctx);
+        host.set(kActiveContextHostSlot, &actx);
 
         ExecResult r = BytecodeVM::run(*program_, frame, host, limits_);
         if (!r.ok()) {
@@ -546,7 +648,8 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
     };
 
     const size_t n_metrics = req.metrics.size();
-    const bool has_group_by = !group_path.empty();
+    const bool use_prop_group_by = req.active_type && !req.group_by_property.empty();
+    const bool has_group_by = use_prop_group_by || !group_path.empty();
 
     auto run_shard = [&](size_t shard_idx) -> LocalAgg {
         LocalAgg local;
@@ -567,7 +670,15 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
                 if (!has_group_by) {
                     target_acc = &global_acc;
                 } else {
-                    const std::string_view gk = group_path.read_group_key(view, g_scratch);
+                    ExecResult group_er;
+                    std::string_view gk;
+                    if (use_prop_group_by) {
+                        group_er = req.active_type->eval_property(
+                            view, req.group_by_property, frame, req.ctx);
+                        gk = format_dendron_group_key(group_er, g_scratch);
+                    } else {
+                        gk = group_path.read_group_key(view, g_scratch);
+                    }
                     auto it = local.groups.find(gk);
                     if (it == local.groups.end()) {
                         it = local.groups
@@ -580,7 +691,20 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
                 for (size_t mi = 0; mi < n_metrics; ++mi) {
                     const auto& spec = req.metrics[mi];
                     auto& acc = (*target_acc)[mi];
-                    if (spec.kind == AggKind::Count && metric_paths[mi].empty()) {
+                    if (!spec.property_name.empty() && req.active_type) {
+                        const ExecResult pr = req.active_type->eval_property(
+                            view, spec.property_name, frame, req.ctx);
+                        if (pr.ok()) {
+                            if (pr.value.type_id() == kTypeInt64) {
+                                acc.add_sample(static_cast<double>(pr.value.as_i64()));
+                            } else if (pr.value.type_id() == kTypeFloat64) {
+                                acc.add_sample(pr.value.as_f64());
+                            } else if (spec.kind == AggKind::Count && !pr.value.is_null()) {
+                                ++acc.count;
+                                acc.has_value = true;
+                            }
+                        }
+                    } else if (spec.kind == AggKind::Count && metric_paths[mi].empty()) {
                         ++acc.count;
                         acc.has_value = true;
                     } else {
@@ -796,7 +920,7 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
         return err_buf;
     };
 
-    if (req_env.size() < lite3cpp::config::node_size) {
+    if (!is_valid_lite3_object(req_env)) {
         return make_err("invalid_pushdown_envelope");
     }
 
@@ -804,21 +928,45 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
     const std::string_view prefix = req_env.try_get_str(0, "prefix"_hk).value_or("");
     const std::string_view start_key = req_env.try_get_str(0, "start_key"_hk).value_or("");
 
-    // Compile optional predicate (binary Lite3 or JSON string) via bounded AST cache
+    // Optional ActiveType resolution for computed-property predicates and aggregations
+    std::shared_ptr<const ActiveType> active_type;
+    if (req_env.get_type_noexcept(0, "type"_hk) != lite3cpp::Type::Invalid) {
+        auto type_sv = req_env.try_get_str(0, "type"_hk);
+        if (!type_sv.has_value() || type_sv->empty()) {
+            return make_err("invalid_active_type");
+        }
+        active_type = resolve_active_type_spec(engine.active_type_registry(), *type_sv);
+        if (!active_type) {
+            return make_err("unknown_active_type");
+        }
+    }
+
+    // Compile optional predicate (binary Lite3 or JSON string)
     std::shared_ptr<const CompiledShardPredicate> pred;
     const auto pval = req_env.try_get_value(0, "predicate_ast"_hk);
     if (pval.type == lite3cpp::Type::Bytes) {
-        auto res = compile_shard_predicate_cached(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pval.bytes.data()),
-                                     pval.bytes.size()),
-            /*is_binary_lite3=*/true);
+        auto res = active_type
+                       ? CompiledShardPredicate::compile_lite3(
+                             lite3cpp::Buffer::from_view(
+                                 reinterpret_cast<const uint8_t*>(pval.bytes.data()),
+                                 pval.bytes.size()),
+                             nullptr, {}, active_type.get())
+                       : compile_shard_predicate_cached(
+                             std::span<const uint8_t>(
+                                 reinterpret_cast<const uint8_t*>(pval.bytes.data()),
+                                 pval.bytes.size()),
+                             /*is_binary_lite3=*/true);
         if (!res.ok()) return make_err("predicate_compile_failed");
         pred = std::move(res.value());
     } else if (pval.type == lite3cpp::Type::String) {
-        auto res = compile_shard_predicate_cached(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(pval.str.data()),
-                                     pval.str.size()),
-            /*is_binary_lite3=*/false);
+        auto res = active_type
+                       ? CompiledShardPredicate::compile_json(
+                             pval.str, nullptr, {}, active_type.get())
+                       : compile_shard_predicate_cached(
+                             std::span<const uint8_t>(
+                                 reinterpret_cast<const uint8_t*>(pval.str.data()),
+                                 pval.str.size()),
+                             /*is_binary_lite3=*/false);
         if (!res.ok()) return make_err("predicate_compile_failed");
         pred = std::move(res.value());
     }
@@ -837,8 +985,11 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
         areq.principal_id = principal_id;
         areq.predicate = std::move(pred);
         areq.group_by_path.assign(req_env.try_get_str(0, "group_by"_hk).value_or(""));
+        areq.active_type = active_type ? active_type : engine.resolve_active_type(prefix);
+        areq.group_by_property.assign(req_env.try_get_str(0, "group_by_property"_hk).value_or(""));
         areq.ctx = ctx_view;
 
+        bool needs_active_type = !areq.group_by_property.empty();
         if (auto marr = req_env.try_get_arr(0, "metrics"_hk)) {
             const uint32_t n = req_env.arr_size(*marr);
             areq.metrics.reserve(n);
@@ -848,9 +999,16 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
                     spec.name.assign(req_env.try_get_str(*mofs, "name"_hk).value_or("m"));
                     spec.kind = parse_agg_kind(req_env.try_get_str(*mofs, "kind"_hk).value_or("count"));
                     spec.value_path.assign(req_env.try_get_str(*mofs, "path"_hk).value_or(""));
+                    spec.property_name.assign(req_env.try_get_str(*mofs, "property"_hk).value_or(""));
+                    if (!spec.property_name.empty()) {
+                        needs_active_type = true;
+                    }
                     areq.metrics.push_back(std::move(spec));
                 }
             }
+        }
+        if (needs_active_type && !areq.active_type) {
+            return make_err("missing_active_type");
         }
         const bool partial = req_env.try_get_bool(0, "partial"_hk).value_or(false);
         return engine.pushdown_aggregate(areq).to_lite3_buffer(partial);
@@ -883,6 +1041,223 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
     }
 
     return engine.pushdown_scan(sreq).to_lite3_buffer();
+}
+
+// ============================================================================
+// Wire ACTIVE_CALL Executor (put / invoke / create + self-carrying ActiveEnvelope)
+// ============================================================================
+
+lite3cpp::Buffer execute_wire_active_call(Engine& engine,
+                                          lite3cpp::BufferView req_env,
+                                          uint32_t principal_id) {
+    auto make_err = [](std::string_view error_code,
+                       std::string_view check_name = {},
+                       std::string_view detail = {}) -> lite3cpp::Buffer {
+        lite3cpp::Buffer err(128 + error_code.size() + check_name.size() + detail.size());
+        err.init_object();
+        err.set_str(0, "error"_hk, error_code);
+        err.set_str(0, "check_name"_hk, check_name);
+        err.set_str(0, "detail"_hk, detail);
+        return err;
+    };
+
+    try {
+        if (!is_valid_lite3_object(req_env)) {
+            return make_err("invalid_active_envelope", "", "request envelope is not a valid Lite3 Object");
+        }
+
+        const auto op_opt = req_env.try_get_str(0, "op"_hk);
+        if (!op_opt.has_value()) {
+            return make_err("invalid_op", "", "missing or non-string 'op'");
+        }
+        const std::string_view op = *op_opt;
+        const bool is_put = (op == "put");
+        const bool is_invoke = (op == "invoke");
+        const bool is_create = (op == "create");
+        if (!is_put && !is_invoke && !is_create) {
+            return make_err("unknown_op", "", "unsupported 'op': expected 'put', 'invoke', or 'create'");
+        }
+
+        const auto key_opt = req_env.try_get_str(0, "key"_hk);
+        if (!key_opt.has_value() || key_opt->empty()) {
+            return make_err("missing_key", "", "missing or empty 'key'");
+        }
+        const std::string_view key = *key_opt;
+
+        std::string_view method;
+        if (is_invoke) {
+            const auto method_opt = req_env.try_get_str(0, "method"_hk);
+            if (!method_opt.has_value() || method_opt->empty()) {
+                return make_err("missing_method", "", "invoke requires non-empty 'method'");
+            }
+            method = *method_opt;
+        }
+
+        // Validate optional ctx bytes before any side effects
+        lite3cpp::BufferView ctx_view{};
+        if (req_env.get_type_noexcept(0, "ctx"_hk) != lite3cpp::Type::Invalid) {
+            const auto cbytes = req_env.try_get_bytes(0, "ctx"_hk);
+            if (!cbytes.has_value()) {
+                return make_err("invalid_ctx", "", "'ctx' must be Bytes");
+            }
+            if (!cbytes->empty()) {
+                ctx_view = lite3cpp::BufferView(
+                    reinterpret_cast<const uint8_t*>(cbytes->data()), cbytes->size());
+                if (!is_valid_lite3_object(ctx_view)) {
+                    return make_err("invalid_ctx", "", "'ctx' is not a valid Lite3 Object");
+                }
+            }
+        }
+
+        // Validate optional explicit type string shape before unpacking any envelope
+        std::optional<std::string_view> explicit_type_name;
+        if (req_env.get_type_noexcept(0, "type"_hk) != lite3cpp::Type::Invalid) {
+            const auto tsv = req_env.try_get_str(0, "type"_hk);
+            if (!tsv.has_value() || tsv->empty()) {
+                return make_err("invalid_type", "", "'type' must be a non-empty string");
+            }
+            explicit_type_name = *tsv;
+        }
+
+        // Validate optional payload bytes shape
+        bool has_explicit_payload = false;
+        lite3cpp::BufferView explicit_payload_view{};
+        if (req_env.get_type_noexcept(0, "payload"_hk) != lite3cpp::Type::Invalid) {
+            const auto pbytes = req_env.try_get_bytes(0, "payload"_hk);
+            if (!pbytes.has_value()) {
+                return make_err("invalid_payload", "", "'payload' must be Bytes");
+            }
+            has_explicit_payload = true;
+            explicit_payload_view = lite3cpp::BufferView(
+                reinterpret_cast<const uint8_t*>(pbytes->data()), pbytes->size());
+        }
+
+        // Validate optional envelope bytes shape
+        bool has_envelope = false;
+        lite3cpp::BufferView envelope_view{};
+        if (req_env.get_type_noexcept(0, "envelope"_hk) != lite3cpp::Type::Invalid) {
+            const auto ebytes = req_env.try_get_bytes(0, "envelope"_hk);
+            if (!ebytes.has_value()) {
+                return make_err("invalid_envelope", "", "'envelope' must be Bytes");
+            }
+            has_envelope = true;
+            envelope_view = lite3cpp::BufferView(
+                reinterpret_cast<const uint8_t*>(ebytes->data()), ebytes->size());
+        }
+
+        // Check ACL before unpacking a self-carrying envelope so unauthorized callers
+        // cannot register types in engine.active_type_registry().
+        auto* store = engine.get_store();
+        if (!store) {
+            return make_err("store_unavailable", "", "backing store is unavailable");
+        }
+        if (principal_id != l3kv::INTERNAL_UID && principal_id != l3kv::ADMIN_UID) {
+            const auto perm = store->credentials().check_permission(principal_id, key);
+            const bool can_read = (perm & l3kv::Permission::READ) || (perm & l3kv::Permission::ADMIN);
+            const bool can_write = (perm & l3kv::Permission::WRITE) || (perm & l3kv::Permission::ADMIN);
+            if ((is_invoke && (!can_read || !can_write)) || (!is_invoke && !can_write)) {
+                return make_err("unauthorized", "", "Access Denied for key " + std::string(key));
+            }
+        }
+
+        // Unpack self-carrying ActiveEnvelope if provided (validates fingerprint before registering)
+        UnpackedEnvelope unpacked;
+        if (has_envelope) {
+            auto ur = ActiveEnvelope::unpack(envelope_view, engine.active_type_registry(), unpacked);
+            if (!ur.ok()) {
+                return make_err(
+                    "invalid_envelope",
+                    "",
+                    first_diagnostic_message(ur.diagnostics(), "ActiveEnvelope unpack failed"));
+            }
+        }
+
+        // Resolve optional explicit ActiveType
+        std::shared_ptr<const ActiveType> explicit_type;
+        bool from_explicit_type_field = false;
+        if (explicit_type_name.has_value()) {
+            explicit_type = resolve_active_type_spec(engine.active_type_registry(), *explicit_type_name);
+            if (!explicit_type) {
+                return make_err("unknown_type", "", "ActiveType not registered: " + std::string(*explicit_type_name));
+            }
+            from_explicit_type_field = true;
+            if (unpacked.type &&
+                unpacked.type->type_fingerprint() != explicit_type->type_fingerprint()) {
+                return make_err("type_mismatch", "", "'type' does not match unpacked ActiveEnvelope type");
+            }
+        } else if (unpacked.type) {
+            explicit_type = unpacked.type;
+        }
+
+        // Enforce bound-prefix governance: wire 'type' or 'envelope' cannot spoof past a bound prefix
+        std::shared_ptr<const ActiveType> bound_type = engine.resolve_active_type(key);
+        std::shared_ptr<const ActiveType> target_type = explicit_type;
+        if (bound_type && explicit_type &&
+            bound_type->type_fingerprint() != explicit_type->type_fingerprint()) {
+            if (from_explicit_type_field || bound_type->name() != explicit_type->name()) {
+                return make_err(
+                    "type_mismatch",
+                    "",
+                    "ActiveType conflicts with bound prefix governance (" + bound_type->qualified_name() + ")");
+            }
+            // Same type family carried in envelope (e.g. older version): let bound prefix govern + migrate
+            target_type = bound_type;
+        }
+
+        if (is_put) {
+            lite3cpp::BufferView payload_view{};
+            if (has_explicit_payload) {
+                payload_view = explicit_payload_view;
+            } else if (has_envelope) {
+                if (unpacked.items.size() != 1) {
+                    return make_err(
+                        "invalid_envelope",
+                        "",
+                        "put ActiveEnvelope must contain exactly 1 item");
+                }
+                payload_view = unpacked.items[0];
+            } else {
+                return make_err("missing_payload", "", "put requires 'payload' or 'envelope'");
+            }
+
+            auto pr = engine.put_active(key, payload_view, target_type, principal_id, ctx_view);
+            if (!pr.ok) {
+                return make_err(error_code_to_string(pr.error), pr.check_name, pr.detail);
+            }
+            return lite3cpp::Buffer(std::vector<uint8_t>(
+                payload_view.data(), payload_view.data() + payload_view.size()));
+        }
+
+        if (is_invoke) {
+            lite3cpp::Buffer out(512);
+            auto mr = engine.invoke_active_method(key, method, out, target_type, principal_id, ctx_view);
+            if (!mr.ok) {
+                return make_err(error_code_to_string(mr.error), mr.check_name, mr.detail);
+            }
+            return out;
+        }
+
+        // op == "create"
+        std::shared_ptr<const ActiveType> create_type = target_type ? target_type : bound_type;
+        if (!create_type) {
+            return make_err("unknown_type", "", "create requires 'type', 'envelope', or bound prefix");
+        }
+        EvalFrame frame;
+        lite3cpp::Buffer created(256);
+        auto cr = create_type->create_object(created, frame, ctx_view, /*stamp_type_tags=*/true);
+        if (!cr.ok) {
+            return make_err(error_code_to_string(cr.error), cr.check_name, cr.detail);
+        }
+        auto pr = engine.put_active(key, created.view(), create_type, principal_id, ctx_view);
+        if (!pr.ok) {
+            return make_err(error_code_to_string(pr.error), pr.check_name, pr.detail);
+        }
+        return created;
+    } catch (const std::exception& e) {
+        return make_err("internal_error", "", e.what());
+    } catch (...) {
+        return make_err("internal_error", "", "unknown exception in execute_wire_active_call");
+    }
 }
 
 }  // namespace l3kvg

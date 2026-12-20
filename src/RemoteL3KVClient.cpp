@@ -1773,6 +1773,39 @@ lite3cpp::Buffer RemoteL3KVClient::pushdown_remote(
     return lite3cpp::Buffer(std::vector<uint8_t>(ptr, ptr + msg.size()));
 }
 
+lite3cpp::Buffer RemoteL3KVClient::active_call_remote(
+    lite3::NodeID owner_id,
+    lite3cpp::BufferView request_envelope,
+    uint32_t principal_id) {
+    PeerState* peer = nullptr;
+    auto* recv_msgs = send_and_recv_rpc_opt(
+        owner_id,
+        [&](zmq::socket_t& sock) {
+            sock.send(zmq::message_t(), zmq::send_flags::sndmore);
+            uint32_t pid = principal_id;
+            sock.send(zmq::message_t(&pid, 4), zmq::send_flags::sndmore);
+            sock.send(zmq::message_t("ACTIVE_CALL", 11), zmq::send_flags::sndmore);
+            sock.send(zmq::message_t(request_envelope.data(), request_envelope.size()), zmq::send_flags::none);
+        },
+        "Remote active call timed out",
+        &peer);
+    if (!recv_msgs || recv_msgs->size() < 2) return {};
+
+    const auto& msg = (*recv_msgs)[1];
+    if (is_err_frame(msg)) {
+        if (is_server_err_frame(msg)) {
+            if (peer) report_failure_peer(*peer);
+            else report_failure(owner_id);
+        }
+        return {};
+    }
+    if (peer) report_success_peer(*peer);
+    else report_success(owner_id);
+    if (msg.size() == 0) return {};
+    const uint8_t* ptr = static_cast<const uint8_t*>(msg.data());
+    return lite3cpp::Buffer(std::vector<uint8_t>(ptr, ptr + msg.size()));
+}
+
 std::future<lite3cpp::Buffer> RemoteL3KVClient::transform_remote_async(
     lite3::NodeID owner_id,
     const std::string& key,
@@ -1793,6 +1826,19 @@ std::future<lite3cpp::Buffer> RemoteL3KVClient::pushdown_remote_async(
     uint32_t principal_id) {
     auto task = [this, owner_id, env = std::move(request_envelope), principal_id]() mutable {
         return pushdown_remote(owner_id, env.view(), principal_id);
+    };
+    if (task_pool_) {
+        return task_pool_->enqueue(std::move(task));
+    }
+    return std::async(std::launch::async, std::move(task));
+}
+
+std::future<lite3cpp::Buffer> RemoteL3KVClient::active_call_remote_async(
+    lite3::NodeID owner_id,
+    lite3cpp::Buffer request_envelope,
+    uint32_t principal_id) {
+    auto task = [this, owner_id, env = std::move(request_envelope), principal_id]() mutable {
+        return active_call_remote(owner_id, env.view(), principal_id);
     };
     if (task_pool_) {
         return task_pool_->enqueue(std::move(task));
