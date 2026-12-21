@@ -3,6 +3,7 @@
 #include "L3KVG/Query.hpp"
 #include "L3KVG/KeyBuilder.hpp"
 #include "L3KVG/MutationBatch.hpp"
+#include "L3KVG/SynthBridge.hpp"
 #include "engine/store.hpp"
 #include <algorithm>
 #include <bit>
@@ -1422,14 +1423,27 @@ bool Engine::apply_batch(const lite3cpp::Buffer& buffer, uint32_t principal_id) 
     }
 }
 
-bool Engine::transform_blob(std::string_view key,
-                            const dendron::CompiledLens& lens,
-                            lite3cpp::Buffer& out,
-                            uint32_t principal_id,
-                            lite3cpp::BufferView lens_ctx) {
-    if (!store_ || key.empty()) {
+dendron::Result<void> Engine::transform_blob_impl(
+    std::string_view key,
+    const dendron::CompiledLens& lens,
+    lite3cpp::Buffer& out,
+    uint32_t principal_id,
+    lite3cpp::BufferView lens_ctx,
+    std::optional<size_t> max_output_bytes) {
+    auto fail = [&](dendron::ErrorCode code, std::string msg) -> dendron::Result<void> {
         out.clear();
-        return false;
+        return dendron::Result<void>::failure(dendron::Diagnostic{
+            dendron::Severity::Error,
+            code,
+            std::move(msg),
+            dendron::kInvalidNode,
+            {},
+        });
+    };
+
+    if (!store_ || key.empty()) {
+        return fail(dendron::ErrorCode::DomainValidationFailed,
+                    "key is empty or store is unavailable");
     }
     const auto node_id = parse_node_key_id(key);
     const size_t stripe = key_rmw_stripe(key, node_id, node_rmw_locks_.size());
@@ -1437,20 +1451,27 @@ bool Engine::transform_blob(std::string_view key,
 
     auto blob = store_->get_blob(key, principal_id);
     if (!blob) {
-        out.clear();
-        return false;
+        return fail(dendron::ErrorCode::DomainValidationFailed,
+                    "key not found or access denied");
     }
     auto bv = blob->view();
     if (bv.size() < sizeof(lite3cpp::PackedNodeLayout)) {
-        out.clear();
-        return false;
+        return fail(dendron::ErrorCode::WireDecodeError,
+                    "stored blob is malformed or truncated");
     }
 
     lite3cpp::BufferView in_view(bv.data(), bv.size());
     auto res = lens.apply(in_view, out, lens_ctx);
     if (!res.ok()) {
-        out.clear();
-        return false;
+        return fail(res.error != dendron::ErrorCode::Ok ? res.error
+                                                        : dendron::ErrorCode::DomainValidationFailed,
+                    "lens execution failed");
+    }
+
+    if (max_output_bytes.has_value() && out.size() > *max_output_bytes) {
+        return fail(dendron::ErrorCode::DomainValidationFailed,
+                    "lens output size (" + std::to_string(out.size()) +
+                        ") exceeds max_output_bytes (" + std::to_string(*max_output_bytes) + ")");
     }
 
     if (has_active_prefixes_.load(std::memory_order_acquire)) [[unlikely]] {
@@ -1458,21 +1479,29 @@ bool Engine::transform_blob(std::string_view key,
             dendron::EvalFrame frame;
             auto vr = active_type->validate(out.view(), frame, lens_ctx);
             if (!vr.ok) {
-                out.clear();
-                return false;
+                return fail(vr.error != dendron::ErrorCode::Ok
+                                ? vr.error
+                                : dendron::ErrorCode::DomainValidationFailed,
+                            vr.check_name.empty() ? vr.detail : (vr.check_name + ": " + vr.detail));
             }
             lite3cpp::Buffer migrated_buf;
             lite3cpp::BufferView cur_in_view;
             auto mig_res = maybe_migrate_old_view(
                 *active_type, active_types_, in_view, migrated_buf, frame, lens_ctx, cur_in_view);
             if (!mig_res.ok) {
-                out.clear();
-                return false;
+                return fail(mig_res.error != dendron::ErrorCode::Ok
+                                ? mig_res.error
+                                : dendron::ErrorCode::DomainValidationFailed,
+                            mig_res.check_name.empty()
+                                ? mig_res.detail
+                                : (mig_res.check_name + ": " + mig_res.detail));
             }
             auto gr = active_type->can_transition(cur_in_view, out.view(), frame, lens_ctx);
             if (!gr.ok) {
-                out.clear();
-                return false;
+                return fail(gr.error != dendron::ErrorCode::Ok
+                                ? gr.error
+                                : dendron::ErrorCode::DomainValidationFailed,
+                            gr.check_name.empty() ? gr.detail : (gr.check_name + ": " + gr.detail));
             }
         }
     }
@@ -1481,15 +1510,193 @@ bool Engine::transform_blob(std::string_view key,
     std::string out_str(reinterpret_cast<const char*>(out.data()), out.size());
     try {
         store_->put(key_str, std::move(out_str), principal_id);
+    } catch (const std::exception& e) {
+        return fail(dendron::ErrorCode::DomainValidationFailed, e.what());
     } catch (...) {
-        out.clear();
-        return false;
+        return fail(dendron::ErrorCode::DomainValidationFailed,
+                    "failed to persist transformed blob");
     }
 
     if (node_id.has_value()) {
         invalidate_node_cache(*node_id);
     }
-    return true;
+    return dendron::Result<void>::success();
+}
+
+bool Engine::transform_blob(std::string_view key,
+                            const dendron::CompiledLens& lens,
+                            lite3cpp::Buffer& out,
+                            uint32_t principal_id,
+                            lite3cpp::BufferView lens_ctx) {
+    return transform_blob_impl(key, lens, out, principal_id, lens_ctx, std::nullopt).ok();
+}
+
+dendron::Result<lite3cpp::Buffer> Engine::transform_blob_bundle(
+    std::string_view key,
+    lite3cpp::BufferView bundle_view,
+    const dendron::synth::IBundleSealer& sealer,
+    uint32_t principal_id,
+    lite3cpp::BufferView ctx_view,
+    dendron::synth::UnpackOptions opts) {
+    auto fail = [](dendron::ErrorCode code, std::string msg) {
+        return dendron::Result<lite3cpp::Buffer>::failure(dendron::Diagnostic{
+            dendron::Severity::Error,
+            code,
+            std::move(msg),
+            dendron::kInvalidNode,
+            {},
+        });
+    };
+
+    try {
+        // Production execution strictly requires APPROVED bundles; ignore any caller override.
+        opts.allow_verified_only = false;
+
+        auto schema = dendron::default_lens_schema();
+        auto unpacked = dendron::synth::unpack_verified_bundle(
+            bundle_view, kSynthProfileLens, schema->fingerprint(), sealer, opts);
+        if (!unpacked.ok()) {
+            return dendron::Result<lite3cpp::Buffer>::failure(unpacked.diagnostics());
+        }
+
+        const dendron::synth::VerifiedBundleView& view = unpacked.value();
+        if (view.lifecycle.status != dendron::synth::BundleStatus::Approved) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Lens bundle must have APPROVED lifecycle status");
+        }
+        if (view.artifact_kind != dendron::synth::ArtifactKind::AstModule) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Lens bundle artifact_kind mismatch (expected ast_module, got " +
+                            std::string(dendron::synth::artifact_kind_name(view.artifact_kind)) +
+                            ")");
+        }
+        if (view.payload_bytes.empty()) {
+            return fail(dendron::ErrorCode::WireDecodeError, "Lens bundle payload_lite3 is empty");
+        }
+
+        const lite3cpp::Buffer payload_buf =
+            lite3cpp::Buffer::from_view(view.payload_bytes.data(), view.payload_bytes.size());
+        auto compiled = dendron::CompiledLens::compile_lite3(
+            payload_buf, schema, view.exec_limits.vm_limits);
+        if (!compiled.ok()) {
+            return dendron::Result<lite3cpp::Buffer>::failure(compiled.diagnostics());
+        }
+
+        const auto& lens = compiled.value();
+        if (!lens || !lens->program()) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Compiled lens program is missing");
+        }
+        if (lens->program()->code.size() > view.exec_limits.max_bytecode_ops) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Compiled lens bytecode ops (" +
+                            std::to_string(lens->program()->code.size()) +
+                            ") exceed bundle max_bytecode_ops (" +
+                            std::to_string(view.exec_limits.max_bytecode_ops) + ")");
+        }
+
+        lite3cpp::Buffer out;
+        auto tr = transform_blob_impl(
+            key, *lens, out, principal_id, ctx_view, view.exec_limits.max_output_bytes);
+        if (!tr.ok()) {
+            return dendron::Result<lite3cpp::Buffer>::failure(tr.diagnostics());
+        }
+        return dendron::Result<lite3cpp::Buffer>::success(std::move(out));
+    } catch (const std::exception& e) {
+        return fail(dendron::ErrorCode::WireDecodeError, e.what());
+    } catch (...) {
+        return fail(dendron::ErrorCode::WireDecodeError,
+                    "Unknown exception in transform_blob_bundle");
+    }
+}
+
+dendron::Result<std::shared_ptr<const dendron::ActiveType>> Engine::register_active_type_bundle(
+    lite3cpp::BufferView bundle_view,
+    const dendron::synth::IBundleSealer& sealer,
+    dendron::synth::UnpackOptions opts) {
+    using Ret = dendron::Result<std::shared_ptr<const dendron::ActiveType>>;
+    auto fail = [](dendron::ErrorCode code, std::string msg) {
+        return Ret::failure(dendron::Diagnostic{
+            dendron::Severity::Error,
+            code,
+            std::move(msg),
+            dendron::kInvalidNode,
+            {},
+        });
+    };
+
+    try {
+        // Production registration strictly requires APPROVED bundles; ignore any caller override.
+        opts.allow_verified_only = false;
+
+        auto schema = dendron::default_active_schema();
+        auto unpacked = dendron::synth::unpack_verified_bundle(
+            bundle_view, kSynthProfileActiveType, schema->fingerprint(), sealer, opts);
+        if (!unpacked.ok()) {
+            return Ret::failure(unpacked.diagnostics());
+        }
+
+        const dendron::synth::VerifiedBundleView& view = unpacked.value();
+        if (view.lifecycle.status != dendron::synth::BundleStatus::Approved) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "ActiveType bundle must have APPROVED lifecycle status");
+        }
+        if (view.artifact_kind != dendron::synth::ArtifactKind::ActiveTypeSpec) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "ActiveType bundle artifact_kind mismatch (expected active_type, got " +
+                            std::string(dendron::synth::artifact_kind_name(view.artifact_kind)) +
+                            ")");
+        }
+        if (view.payload_bytes.empty()) {
+            return fail(dendron::ErrorCode::WireDecodeError,
+                        "ActiveType bundle payload_lite3 is empty");
+        }
+
+        const lite3cpp::Buffer payload_buf =
+            lite3cpp::Buffer::from_view(view.payload_bytes.data(), view.payload_bytes.size());
+        auto compiled_res = dendron::ActiveType::compile_lite3(
+            payload_buf, &active_types_, schema, view.exec_limits.vm_limits);
+        if (!compiled_res.ok()) {
+            return Ret::failure(compiled_res.diagnostics());
+        }
+
+        std::shared_ptr<const dendron::ActiveType> compiled = std::move(compiled_res.value());
+        if (!compiled) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Compiled ActiveType is null");
+        }
+        if (compiled->max_program_bytecode_ops() > view.exec_limits.max_bytecode_ops) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Compiled ActiveType max program bytecode ops (" +
+                            std::to_string(compiled->max_program_bytecode_ops()) +
+                            ") exceed bundle max_bytecode_ops (" +
+                            std::to_string(view.exec_limits.max_bytecode_ops) + ")");
+        }
+
+        // Preserve immutability & anti-hijack guarantees:
+        // duplicate same-fingerprint returns existing; different-fingerprint fails DuplicateDefinition.
+        std::lock_guard<std::mutex> reg_lock(active_type_reg_mu_);
+        if (auto existing =
+                active_types_.find_by_name_version(compiled->name(), compiled->version())) {
+            if (existing->type_fingerprint() == compiled->type_fingerprint()) {
+                return Ret::success(std::move(existing));
+            }
+            return fail(dendron::ErrorCode::DuplicateDefinition,
+                        "ActiveType '" + compiled->qualified_name() +
+                            "' is already registered with a different fingerprint");
+        }
+
+        if (!active_types_.register_type(compiled)) {
+            return fail(dendron::ErrorCode::DomainValidationFailed,
+                        "Failed to register ActiveType '" + compiled->qualified_name() + "'");
+        }
+        return Ret::success(std::move(compiled));
+    } catch (const std::exception& e) {
+        return fail(dendron::ErrorCode::WireDecodeError, e.what());
+    } catch (...) {
+        return fail(dendron::ErrorCode::WireDecodeError,
+                    "Unknown exception in register_active_type_bundle");
+    }
 }
 
 void Engine::bind_active_type_prefix(std::string prefix, std::shared_ptr<const dendron::ActiveType> type) {

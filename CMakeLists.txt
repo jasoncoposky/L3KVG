@@ -38,6 +38,7 @@ add_library(l3kvg_engine STATIC
     src/BinaryEdgeWAL.cpp
     src/PropertyIndex.cpp
     src/ShardPushdown.cpp
+    src/SynthBridge.cpp
 )
 
 include(CheckCXXCompilerFlag)
@@ -83,6 +84,7 @@ target_link_libraries(l3kvg_engine PUBLIC
     l3std
     dendron_lens_lite3
     dendron_active_lite3
+    dendron_synth
     libzmq
     cppzmq
     
@@ -136,6 +138,10 @@ add_test(NAME test_active_objects COMMAND test_active_objects)
 add_executable(test_shard_pushdown tests/test_shard_pushdown.cpp)
 target_link_libraries(test_shard_pushdown PRIVATE l3kvg_engine gtest_main Threads::Threads)
 add_test(NAME test_shard_pushdown COMMAND test_shard_pushdown)
+
+add_executable(test_synth_bridge tests/test_synth_bridge.cpp)
+target_link_libraries(test_synth_bridge PRIVATE l3kvg_engine gtest_main Threads::Threads)
+add_test(NAME test_synth_bridge COMMAND test_synth_bridge)
 
 add_executable(test_remote_client tests/test_remote_client.cpp)
 target_link_libraries(test_remote_client PRIVATE l3kvg_engine gtest_main Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)

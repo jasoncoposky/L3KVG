@@ -9,6 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <list>
+#include <optional>
 #include <vector>
 #include <cstdint>
 
@@ -21,6 +22,7 @@
 #include "L3KVG/LabelRegistry.hpp"
 #include "dendron/lens_lite3.hpp"
 #include "dendron/active_lite3.hpp"
+#include "dendron/synth.hpp"
 #include "L3KVG/ShardPushdown.hpp"
 #include "L3KVG/AdjacencyStore.hpp"
 #include "L3KVG/BinaryEdgeWAL.hpp"
@@ -139,6 +141,18 @@ public:
                                     uint32_t principal_id = INTERNAL_UID,
                                     lite3cpp::BufferView lens_ctx = {});
 
+  /// Verifies an APPROVED `l3kvg.lens.v1` ExecutableBundle fail-closed, enforces
+  /// `exec_limits` (`vm_limits`, `max_output_bytes`, `max_bytecode_ops`), and atomically
+  /// transforms the stored blob under `key` while preserving bound-prefix active-object
+  /// enforcement and ACL checks.
+  [[nodiscard]] dendron::Result<lite3cpp::Buffer> transform_blob_bundle(
+      std::string_view key,
+      lite3cpp::BufferView bundle_view,
+      const dendron::synth::IBundleSealer& sealer,
+      uint32_t principal_id = INTERNAL_UID,
+      lite3cpp::BufferView ctx_view = {},
+      dendron::synth::UnpackOptions opts = {});
+
   /// Executes a Dendron BytecodeVM predicate (+ optional `lite3.lens@1` projection)
   /// directly across local L3KV storage shards over zero-copy `BufferView`s.
   [[nodiscard]] ShardScanResult pushdown_scan(const ShardScanRequest& req);
@@ -150,6 +164,17 @@ public:
   // Active Object Type Registry & Atomic Mutations
   dendron::ActiveTypeRegistry& active_type_registry() noexcept { return active_types_; }
   const dendron::ActiveTypeRegistry& active_type_registry() const noexcept { return active_types_; }
+
+  /// Verifies an APPROVED `l3kvg.active_type.v1` ExecutableBundle fail-closed, compiles
+  /// the ActiveType against `active_type_registry()` for mixin resolution, enforces
+  /// `exec_limits`, and registers it while preserving immutability / anti-hijack guarantees
+  /// (identical fingerprint returns existing type; conflicting fingerprint returns
+  /// `ErrorCode::DuplicateDefinition`).
+  [[nodiscard]] dendron::Result<std::shared_ptr<const dendron::ActiveType>>
+  register_active_type_bundle(
+      lite3cpp::BufferView bundle_view,
+      const dendron::synth::IBundleSealer& sealer,
+      dendron::synth::UnpackOptions opts = {});
 
   void bind_active_type_prefix(std::string prefix, std::shared_ptr<const dendron::ActiveType> type);
   bool unbind_active_type_prefix(std::string_view prefix);
@@ -201,6 +226,14 @@ private:
   size_t get_cache_shard(uint64_t id);
   void invalidate_node_cache(uint64_t id);
 
+  [[nodiscard]] dendron::Result<void> transform_blob_impl(
+      std::string_view key,
+      const dendron::CompiledLens& lens,
+      lite3cpp::Buffer& out,
+      uint32_t principal_id,
+      lite3cpp::BufferView lens_ctx,
+      std::optional<size_t> max_output_bytes);
+
   std::string db_path_;
   std::string dict_path_;
   LabelRegistry label_registry_;
@@ -232,6 +265,7 @@ private:
   SREMetrics metrics_;
 
   dendron::ActiveTypeRegistry active_types_;
+  std::mutex active_type_reg_mu_;
   mutable std::shared_mutex active_prefix_mu_;
   std::vector<std::pair<std::string, std::shared_ptr<const dendron::ActiveType>>> active_prefixes_;
   std::atomic<bool> has_active_prefixes_{false};
