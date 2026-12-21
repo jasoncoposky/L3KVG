@@ -211,6 +211,16 @@ struct CompiledFieldPath {
     return std::string(fallback);
 }
 
+[[nodiscard]] bool active_type_has_property(const ActiveType& type,
+                                            std::string_view prop_name) noexcept {
+    for (const auto& [pname, _] : type.flattened_def().properties) {
+        if (pname == prop_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 // ============================================================================
@@ -228,6 +238,17 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
                 schema = active_type->schema() ? active_type->schema() : default_active_schema();
             } else {
                 schema = default_lens_schema();
+            }
+        } else if (active_type != nullptr) {
+            if (!active_type->schema() ||
+                schema->fingerprint() != active_type->schema()->fingerprint()) {
+                return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::SchemaFingerprintMismatch,
+                    "Shard predicate schema fingerprint does not match ActiveType schema fingerprint",
+                    kInvalidNode,
+                    {},
+                });
             }
         }
 
@@ -333,6 +354,17 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
             } else {
                 schema = default_lens_schema();
             }
+        } else if (active_type != nullptr) {
+            if (!active_type->schema() ||
+                schema->fingerprint() != active_type->schema()->fingerprint()) {
+                return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::SchemaFingerprintMismatch,
+                    "Shard predicate schema fingerprint does not match ActiveType schema fingerprint",
+                    kInvalidNode,
+                    {},
+                });
+            }
         }
         auto dec = decode_json(json, *schema);
         if (!dec.ok()) {
@@ -361,6 +393,17 @@ Result<std::shared_ptr<const CompiledShardPredicate>> CompiledShardPredicate::co
                 schema = active_type->schema() ? active_type->schema() : default_active_schema();
             } else {
                 schema = default_lens_schema();
+            }
+        } else if (active_type != nullptr) {
+            if (!active_type->schema() ||
+                schema->fingerprint() != active_type->schema()->fingerprint()) {
+                return Result<std::shared_ptr<const CompiledShardPredicate>>::failure(Diagnostic{
+                    Severity::Error,
+                    ErrorCode::SchemaFingerprintMismatch,
+                    "Shard predicate schema fingerprint does not match ActiveType schema fingerprint",
+                    kInvalidNode,
+                    {},
+                });
             }
         }
         auto dec = decode_lite3(buf, *schema);
@@ -640,6 +683,18 @@ ShardAggResult Engine::pushdown_aggregate(const ShardAggRequest& req) {
     }
     if (needs_active_type && !req.active_type) {
         return result;
+    }
+    if (needs_active_type) {
+        if (!req.group_by_property.empty() &&
+            !active_type_has_property(*req.active_type, req.group_by_property)) {
+            return result;
+        }
+        for (const auto& m : req.metrics) {
+            if (!m.property_name.empty() &&
+                !active_type_has_property(*req.active_type, m.property_name)) {
+                return result;
+            }
+        }
     }
 
     const CompiledFieldPath group_path = CompiledFieldPath::parse(req.group_by_path);
@@ -1023,6 +1078,18 @@ lite3cpp::Buffer execute_wire_pushdown(Engine& engine,
         if (needs_active_type && !areq.active_type) {
             return make_err("missing_active_type");
         }
+        if (needs_active_type) {
+            if (!areq.group_by_property.empty() &&
+                !active_type_has_property(*areq.active_type, areq.group_by_property)) {
+                return make_err("unknown_active_property");
+            }
+            for (const auto& spec : areq.metrics) {
+                if (!spec.property_name.empty() &&
+                    !active_type_has_property(*areq.active_type, spec.property_name)) {
+                    return make_err("unknown_active_property");
+                }
+            }
+        }
         const bool partial = req_env.try_get_bool(0, "partial"_hk).value_or(false);
         return engine.pushdown_aggregate(areq).to_lite3_buffer(partial);
     }
@@ -1173,41 +1240,128 @@ lite3cpp::Buffer execute_wire_active_call(Engine& engine,
             }
         }
 
-        // Unpack self-carrying ActiveEnvelope if provided (validates fingerprint before registering)
+        // Stage self-carrying ActiveEnvelope WITHOUT mutating engine.active_type_registry() yet.
+        // Fast path: read-only fingerprint cache hit with matching metadata unpacks without mutation.
+        // Cold path: unpack into a temporary staging registry and validate all security/governance
+        // invariants before committing unpacked.type into engine.active_type_registry().
         UnpackedEnvelope unpacked;
+        bool envelope_type_needs_registration = false;
         if (has_envelope) {
-            auto ur = ActiveEnvelope::unpack(envelope_view, engine.active_type_registry(), unpacked);
-            if (!ur.ok()) {
-                return make_err(
-                    "invalid_envelope",
-                    "",
-                    first_diagnostic_message(ur.diagnostics(), "ActiveEnvelope unpack failed"));
+            if (!is_valid_lite3_object(envelope_view)) {
+                return make_err("invalid_envelope", "", "ActiveEnvelope buffer is not a valid Lite3 Object");
+            }
+            bool fast_hit = false;
+            if (const auto fp_opt = envelope_view.try_get_i64(0, "type_fp"_hk); fp_opt.has_value()) {
+                const uint64_t env_fp = static_cast<uint64_t>(*fp_opt);
+                if (auto cached = engine.active_type_registry().find_by_fingerprint(env_fp)) {
+                    const bool has_name =
+                        envelope_view.get_type_noexcept(0, "type_name"_hk) != lite3cpp::Type::Invalid;
+                    const bool has_ver =
+                        envelope_view.get_type_noexcept(0, "type_version"_hk) != lite3cpp::Type::Invalid;
+                    const auto name_opt = envelope_view.try_get_str(0, "type_name"_hk);
+                    const auto ver_opt = envelope_view.try_get_str(0, "type_version"_hk);
+                    const bool name_ok = !has_name || (name_opt.has_value() && cached->name() == *name_opt);
+                    const bool ver_ok = !has_ver || (ver_opt.has_value() && cached->version() == *ver_opt);
+                    if (name_ok && ver_ok) {
+                        auto ur = ActiveEnvelope::unpack(
+                            envelope_view, engine.active_type_registry(), unpacked);
+                        if (!ur.ok()) {
+                            return make_err(
+                                "invalid_envelope",
+                                "",
+                                first_diagnostic_message(ur.diagnostics(), "ActiveEnvelope unpack failed"));
+                        }
+                        fast_hit = true;
+                    }
+                }
+            }
+            if (!fast_hit) {
+                ActiveTypeRegistry staging_reg;
+                for (const auto& existing_t : engine.active_type_registry().list_types()) {
+                    staging_reg.register_type(existing_t);
+                }
+                auto ur = ActiveEnvelope::unpack(envelope_view, staging_reg, unpacked);
+                if (!ur.ok()) {
+                    return make_err(
+                        "invalid_envelope",
+                        "",
+                        first_diagnostic_message(ur.diagnostics(), "ActiveEnvelope unpack failed"));
+                }
+                envelope_type_needs_registration = (unpacked.type != nullptr);
             }
         }
 
-        // Resolve optional explicit ActiveType
+        // Validate staged envelope type BEFORE registering into engine.active_type_registry()
+        std::shared_ptr<const ActiveType> bound_type = engine.resolve_active_type(key);
+        if (envelope_type_needs_registration) {
+            // 1. Immutability: never allow overwriting an existing name@version with a different fingerprint
+            if (auto existing = engine.active_type_registry().find_by_name_version(
+                    unpacked.type->qualified_name())) {
+                if (existing->type_fingerprint() != unpacked.type->type_fingerprint()) {
+                    return make_err(
+                        "type_conflict",
+                        "",
+                        "ActiveType '" + unpacked.type->qualified_name() +
+                            "' is already registered with a different fingerprint");
+                }
+            }
+            // 2. Non-admin family hijack guard: unprivileged principals cannot add new versions to an existing family
+            if (principal_id != l3kv::INTERNAL_UID && principal_id != l3kv::ADMIN_UID) {
+                if (engine.active_type_registry().find_latest(unpacked.type->name()) != nullptr) {
+                    return make_err(
+                        "unauthorized",
+                        "",
+                        "Non-admin principal cannot register a new version of existing ActiveType family '" +
+                            unpacked.type->name() + "'");
+                }
+            }
+            // 3. Bound-prefix anti-spoofing: reject incompatible envelope types before polluting registry
+            if (bound_type) {
+                const bool name_diff = (bound_type->name() != unpacked.type->name());
+                const bool same_ver_fp_diff =
+                    (bound_type->version() == unpacked.type->version() &&
+                     bound_type->type_fingerprint() != unpacked.type->type_fingerprint());
+                if (name_diff || same_ver_fp_diff) {
+                    return make_err(
+                        "type_mismatch",
+                        "",
+                        "ActiveEnvelope type conflicts with bound prefix governance (" +
+                            bound_type->qualified_name() + ")");
+                }
+            }
+        }
+
+        // Resolve optional explicit ActiveType and verify consistency with envelope & bound prefix
         std::shared_ptr<const ActiveType> explicit_type;
         bool from_explicit_type_field = false;
         if (explicit_type_name.has_value()) {
             explicit_type = resolve_active_type_spec(engine.active_type_registry(), *explicit_type_name);
-            if (!explicit_type) {
+            if (explicit_type) {
+                if (unpacked.type &&
+                    unpacked.type->type_fingerprint() != explicit_type->type_fingerprint()) {
+                    return make_err("type_mismatch", "", "'type' does not match unpacked ActiveEnvelope type");
+                }
+            } else if (unpacked.type &&
+                       (unpacked.type->qualified_name() == *explicit_type_name ||
+                        unpacked.type->name() == *explicit_type_name)) {
+                explicit_type = unpacked.type;
+            } else {
                 return make_err("unknown_type", "", "ActiveType not registered: " + std::string(*explicit_type_name));
             }
             from_explicit_type_field = true;
-            if (unpacked.type &&
-                unpacked.type->type_fingerprint() != explicit_type->type_fingerprint()) {
-                return make_err("type_mismatch", "", "'type' does not match unpacked ActiveEnvelope type");
-            }
         } else if (unpacked.type) {
             explicit_type = unpacked.type;
         }
 
         // Enforce bound-prefix governance: wire 'type' or 'envelope' cannot spoof past a bound prefix
-        std::shared_ptr<const ActiveType> bound_type = engine.resolve_active_type(key);
         std::shared_ptr<const ActiveType> target_type = explicit_type;
         if (bound_type && explicit_type &&
             bound_type->type_fingerprint() != explicit_type->type_fingerprint()) {
-            if (from_explicit_type_field || bound_type->name() != explicit_type->name()) {
+            const bool name_diff = (bound_type->name() != explicit_type->name());
+            const bool same_ver_fp_diff =
+                (bound_type->version() == explicit_type->version() &&
+                 bound_type->type_fingerprint() != explicit_type->type_fingerprint());
+            if (from_explicit_type_field || name_diff || same_ver_fp_diff) {
                 return make_err(
                     "type_mismatch",
                     "",
@@ -1217,10 +1371,11 @@ lite3cpp::Buffer execute_wire_active_call(Engine& engine,
             target_type = bound_type;
         }
 
+        // Validate put payload / item count BEFORE committing staged type into registry
+        lite3cpp::BufferView put_payload_view{};
         if (is_put) {
-            lite3cpp::BufferView payload_view{};
             if (has_explicit_payload) {
-                payload_view = explicit_payload_view;
+                put_payload_view = explicit_payload_view;
             } else if (has_envelope) {
                 if (unpacked.items.size() != 1) {
                     return make_err(
@@ -1228,17 +1383,24 @@ lite3cpp::Buffer execute_wire_active_call(Engine& engine,
                         "",
                         "put ActiveEnvelope must contain exactly 1 item");
                 }
-                payload_view = unpacked.items[0];
+                put_payload_view = unpacked.items[0];
             } else {
                 return make_err("missing_payload", "", "put requires 'payload' or 'envelope'");
             }
+        }
 
-            auto pr = engine.put_active(key, payload_view, target_type, principal_id, ctx_view);
+        // All validation & anti-spoofing checks passed; commit staged ActiveType into registry
+        if (envelope_type_needs_registration && unpacked.type) {
+            engine.active_type_registry().register_type(unpacked.type);
+        }
+
+        if (is_put) {
+            auto pr = engine.put_active(key, put_payload_view, target_type, principal_id, ctx_view);
             if (!pr.ok) {
                 return make_err(error_code_to_string(pr.error), pr.check_name, pr.detail);
             }
             return lite3cpp::Buffer(std::vector<uint8_t>(
-                payload_view.data(), payload_view.data() + payload_view.size()));
+                put_payload_view.data(), put_payload_view.data() + put_payload_view.size()));
         }
 
         if (is_invoke) {

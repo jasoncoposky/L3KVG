@@ -1837,7 +1837,10 @@ std::future<lite3cpp::Buffer> RemoteL3KVClient::active_call_remote_async(
     lite3::NodeID owner_id,
     lite3cpp::Buffer request_envelope,
     uint32_t principal_id) {
-    auto task = [this, owner_id, env = std::move(request_envelope), principal_id]() mutable {
+    lite3cpp::Buffer owned = request_envelope.is_view()
+                                 ? clone_or_copy_buffer(request_envelope)
+                                 : std::move(request_envelope);
+    auto task = [this, owner_id, env = std::move(owned), principal_id]() mutable {
         return active_call_remote(owner_id, env.view(), principal_id);
     };
     if (task_pool_) {

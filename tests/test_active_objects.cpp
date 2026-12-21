@@ -1087,6 +1087,65 @@ TEST(L3KVGActiveObjects, ShardPushdownPredicateAndAggregationOverActiveComputedP
     EXPECT_TRUE(r_no_type_metric.groups.empty());
     EXPECT_EQ(r_no_type_metric.records_scanned, 0u);
     EXPECT_EQ(r_no_type_metric.records_matched, 0u);
+
+    // 6. Fail-closed: unknown computed property name in Engine::pushdown_aggregate and execute_wire_pushdown
+    ShardAggRequest unk_group_prop;
+    unk_group_prop.prefix = "branches:";
+    unk_group_prop.active_type = branch_type;
+    unk_group_prop.group_by_property = "no_such_prop";
+    unk_group_prop.metrics.push_back(AggMetricSpec{"cnt", AggKind::Count, "", ""});
+    auto r_unk_group = engine.pushdown_aggregate(unk_group_prop);
+    EXPECT_TRUE(r_unk_group.groups.empty());
+    EXPECT_EQ(r_unk_group.records_scanned, 0u);
+
+    ShardAggRequest unk_metric_prop;
+    unk_metric_prop.prefix = "branches:";
+    unk_metric_prop.active_type = branch_type;
+    unk_metric_prop.metrics.push_back(AggMetricSpec{"bad", AggKind::Sum, "", "no_such_metric_prop"});
+    auto r_unk_metric = engine.pushdown_aggregate(unk_metric_prop);
+    EXPECT_TRUE(r_unk_metric.groups.empty());
+    EXPECT_EQ(r_unk_metric.records_scanned, 0u);
+
+    lite3cpp::Buffer wire_unk_prop(256);
+    wire_unk_prop.init_object();
+    wire_unk_prop.set_str(0, "mode"_hk, "aggregate");
+    wire_unk_prop.set_str(0, "prefix"_hk, "branches:");
+    wire_unk_prop.set_str(0, "type"_hk, "test.Branch@1");
+    wire_unk_prop.set_str(0, "group_by_property"_hk, "does_not_exist");
+    auto wire_unk_resp = execute_wire_pushdown(engine, wire_unk_prop.view());
+    EXPECT_EQ(wire_unk_resp.try_get_str(0, "error"_hk), "unknown_active_property");
+
+    lite3cpp::Buffer wire_unk_metric(256);
+    wire_unk_metric.init_object();
+    wire_unk_metric.set_str(0, "mode"_hk, "aggregate");
+    wire_unk_metric.set_str(0, "prefix"_hk, "branches:");
+    wire_unk_metric.set_str(0, "type"_hk, "test.Branch@1");
+    size_t um_arr = wire_unk_metric.set_arr(0, "metrics"_hk);
+    size_t um0 = wire_unk_metric.arr_append_obj(um_arr);
+    wire_unk_metric.set_str(um0, "name"_hk, "bad");
+    wire_unk_metric.set_str(um0, "kind"_hk, "sum");
+    wire_unk_metric.set_str(um0, "property"_hk, "missing_metric_prop");
+    auto wire_unk_mresp = execute_wire_pushdown(engine, wire_unk_metric.view());
+    EXPECT_EQ(wire_unk_mresp.try_get_str(0, "error"_hk), "unknown_active_property");
+
+    // 7. Mismatched schema (default_lens_schema) + active_type rejected with SchemaFingerprintMismatch
+    auto mismatched_res =
+        CompiledShardPredicate::compile(pred_ast, default_lens_schema(), {}, branch_type.get());
+    ASSERT_FALSE(mismatched_res.ok());
+    ASSERT_FALSE(mismatched_res.diagnostics().empty());
+    EXPECT_EQ(mismatched_res.diagnostics().front().code, ErrorCode::SchemaFingerprintMismatch);
+
+    auto mismatched_json_res = CompiledShardPredicate::compile_json(
+        pred_json_res.value(), default_lens_schema(), {}, branch_type.get());
+    ASSERT_FALSE(mismatched_json_res.ok());
+    ASSERT_FALSE(mismatched_json_res.diagnostics().empty());
+    EXPECT_EQ(mismatched_json_res.diagnostics().front().code, ErrorCode::SchemaFingerprintMismatch);
+
+    auto mismatched_l3_res = CompiledShardPredicate::compile_lite3(
+        pred_l3, default_lens_schema(), {}, branch_type.get());
+    ASSERT_FALSE(mismatched_l3_res.ok());
+    ASSERT_FALSE(mismatched_l3_res.diagnostics().empty());
+    EXPECT_EQ(mismatched_l3_res.diagnostics().front().code, ErrorCode::SchemaFingerprintMismatch);
 }
 
 TEST(L3KVGActiveObjects, WireActiveCallPutInvokeAndSelfCarryingEnvelope) {
@@ -1307,6 +1366,139 @@ TEST(L3KVGActiveObjects, WireActiveCallPutInvokeAndSelfCarryingEnvelope) {
     auto spoof_resp = execute_wire_active_call(engine, spoof_req.view());
     EXPECT_TRUE(spoof_resp.try_get_str(0, "error"_hk).has_value());
     EXPECT_EQ(read_stored_i64(engine, "strict:1", "worm"_hk), 1000);
+
+    // 8. Forged same-name@version ActiveEnvelope (permissive rules, different type_fp) rejected with zero registry pollution
+    ActiveTypeDef forged_def;
+    forged_def.name = "wire.Branch";
+    forged_def.version = "1";  // Collides with legitimate wire.Branch@1!
+    auto forged_type = ActiveType::compile(forged_def).value();
+    ASSERT_NE(forged_type->type_fingerprint(), branch_type->type_fingerprint());
+
+    lite3cpp::Buffer forged_env(2048);
+    ASSERT_TRUE(ActiveEnvelope::pack_single(*forged_type, shrink_obj.view(), forged_env).ok());
+
+    lite3cpp::Buffer forged_req(forged_env.size() + 256);
+    forged_req.init_object();
+    forged_req.set_str(0, "op"_hk, "put");
+    forged_req.set_str(0, "key"_hk, "wire:1");
+    forged_req.set_bytes(0, "envelope"_hk, std::as_bytes(std::span(forged_env.data(), forged_env.size())));
+
+    auto forged_resp = execute_wire_active_call(engine, forged_req.view());
+    EXPECT_EQ(forged_resp.try_get_str(0, "error"_hk), "type_conflict");
+    auto reg_branch = engine.active_type_registry().find_by_name_version("wire.Branch@1");
+    ASSERT_NE(reg_branch, nullptr);
+    EXPECT_EQ(reg_branch->type_fingerprint(), branch_type->type_fingerprint());
+    EXPECT_NE(engine.active_type_registry().find_by_fingerprint(branch_type->type_fingerprint()), nullptr);
+    EXPECT_EQ(engine.active_type_registry().find_by_fingerprint(forged_type->type_fingerprint()), nullptr);
+    EXPECT_EQ(read_stored_i64(engine, "wire:1", "worm"_hk), 2000);
+
+    // 9. Spoofed different-type ActiveEnvelope targeting bound prefix rejected with ZERO registry pollution
+    ActiveTypeDef evil_def;
+    evil_def.name = "wire.EvilBypass";
+    evil_def.version = "1";
+    auto evil_type = ActiveType::compile(evil_def).value();
+    ASSERT_EQ(engine.active_type_registry().find_by_name_version("wire.EvilBypass@1"), nullptr);
+
+    lite3cpp::Buffer evil_env(2048);
+    ASSERT_TRUE(ActiveEnvelope::pack_single(*evil_type, shrink_obj.view(), evil_env).ok());
+
+    lite3cpp::Buffer evil_req(evil_env.size() + 256);
+    evil_req.init_object();
+    evil_req.set_str(0, "op"_hk, "put");
+    evil_req.set_str(0, "key"_hk, "strict:1");
+    evil_req.set_bytes(0, "envelope"_hk, std::as_bytes(std::span(evil_env.data(), evil_env.size())));
+
+    auto evil_resp = execute_wire_active_call(engine, evil_req.view());
+    EXPECT_EQ(evil_resp.try_get_str(0, "error"_hk), "type_mismatch");
+    EXPECT_EQ(engine.active_type_registry().find_by_name_version("wire.EvilBypass@1"), nullptr);
+    EXPECT_EQ(engine.active_type_registry().find_by_fingerprint(evil_type->type_fingerprint()), nullptr);
+    EXPECT_EQ(read_stored_i64(engine, "strict:1", "worm"_hk), 1000);
+
+    // 10. Unauthorized / read-only caller sending self-carrying ActiveEnvelope fails closed without polluting registry
+    constexpr uint32_t kReadOnlyPrincipal = 2001;
+    constexpr uint32_t kWriterPrincipal = 2002;
+    auto& creds = engine.get_store()->credentials();
+    creds.set_acl(kReadOnlyPrincipal, "wire:", l3kv::Permission::READ);
+    creds.set_acl(kWriterPrincipal, "wire:", l3kv::Permission::READ | l3kv::Permission::WRITE);
+
+    ActiveTypeDef unauth_def;
+    unauth_def.name = "wire.UnauthType";
+    unauth_def.version = "1";
+    auto unauth_type = ActiveType::compile(unauth_def).value();
+    lite3cpp::Buffer unauth_env(2048);
+    ASSERT_TRUE(ActiveEnvelope::pack_single(*unauth_type, shrink_obj.view(), unauth_env).ok());
+
+    lite3cpp::Buffer unauth_req(unauth_env.size() + 256);
+    unauth_req.init_object();
+    unauth_req.set_str(0, "op"_hk, "put");
+    unauth_req.set_str(0, "key"_hk, "wire:unauth");
+    unauth_req.set_bytes(0, "envelope"_hk, std::as_bytes(std::span(unauth_env.data(), unauth_env.size())));
+
+    auto unauth_resp = execute_wire_active_call(engine, unauth_req.view(), kReadOnlyPrincipal);
+    EXPECT_EQ(unauth_resp.try_get_str(0, "error"_hk), "unauthorized");
+    EXPECT_EQ(engine.active_type_registry().find_by_name_version("wire.UnauthType@1"), nullptr);
+    EXPECT_EQ(engine.get_store()->get_blob("wire:unauth"), nullptr);
+
+    // Non-admin writer cannot hijack an existing family by registering a new version (wire.Branch@2)
+    ActiveTypeDef hijack_v2_def;
+    hijack_v2_def.name = "wire.Branch";
+    hijack_v2_def.version = "2";
+    auto hijack_v2_type = ActiveType::compile(hijack_v2_def).value();
+    lite3cpp::Buffer hijack_v2_env(2048);
+    ASSERT_TRUE(ActiveEnvelope::pack_single(*hijack_v2_type, shrink_obj.view(), hijack_v2_env).ok());
+
+    lite3cpp::Buffer hijack_v2_req(hijack_v2_env.size() + 256);
+    hijack_v2_req.init_object();
+    hijack_v2_req.set_str(0, "op"_hk, "put");
+    hijack_v2_req.set_str(0, "key"_hk, "wire:hijack");
+    hijack_v2_req.set_bytes(0, "envelope"_hk, std::as_bytes(std::span(hijack_v2_env.data(), hijack_v2_env.size())));
+
+    auto hijack_v2_resp = execute_wire_active_call(engine, hijack_v2_req.view(), kWriterPrincipal);
+    EXPECT_EQ(hijack_v2_resp.try_get_str(0, "error"_hk), "unauthorized");
+    EXPECT_EQ(engine.active_type_registry().find_by_name_version("wire.Branch@2"), nullptr);
+    EXPECT_EQ(engine.get_store()->get_blob("wire:hijack"), nullptr);
+
+    // 11. Unbound active object ("wire:1") rejects ACTIVE_CALL "put" & "invoke" type override with wire.Permissive@1
+    ActiveTypeDef perm_method_def;
+    perm_method_def.name = "wire.PermissiveMethod";
+    perm_method_def.version = "1";
+    {
+        AstBuilder b;
+        NodeId c_all = make_node(b, *schema, "lite3.lens.copy_all").build();
+        NodeId set_w = make_node(b, *schema, "lite3.lens.set")
+                           .attr("key", Value::from_string("worm"))
+                           .child(make_node(b, *schema, "core.literal.i64")
+                                      .attr("value", Value::from_i64(1))
+                                      .build())
+                           .build();
+        b.add_root(make_node(b, *schema, "core.control.seq").child(c_all).child(set_w).build());
+        perm_method_def.methods.push_back(
+            ActiveMethodDef{"extend_worm", nullptr, std::make_shared<AstModule>(b.build_mutable()), ""});
+    }
+    auto perm_method_type = ActiveType::compile(perm_method_def).value();
+    ASSERT_TRUE(engine.active_type_registry().register_type(perm_method_type));
+
+    lite3cpp::Buffer unbound_put_override(512);
+    unbound_put_override.init_object();
+    unbound_put_override.set_str(0, "op"_hk, "put");
+    unbound_put_override.set_str(0, "key"_hk, "wire:1");
+    unbound_put_override.set_str(0, "type"_hk, "wire.Permissive@1");
+    unbound_put_override.set_bytes(0, "payload"_hk, std::as_bytes(std::span(shrink_obj.data(), shrink_obj.size())));
+
+    auto unbound_put_resp = execute_wire_active_call(engine, unbound_put_override.view());
+    EXPECT_EQ(unbound_put_resp.try_get_str(0, "error"_hk), "type_mismatch");
+    EXPECT_EQ(read_stored_i64(engine, "wire:1", "worm"_hk), 2000);
+
+    lite3cpp::Buffer unbound_inv_override(512);
+    unbound_inv_override.init_object();
+    unbound_inv_override.set_str(0, "op"_hk, "invoke");
+    unbound_inv_override.set_str(0, "key"_hk, "wire:1");
+    unbound_inv_override.set_str(0, "method"_hk, "extend_worm");
+    unbound_inv_override.set_str(0, "type"_hk, "wire.PermissiveMethod@1");
+
+    auto unbound_inv_resp = execute_wire_active_call(engine, unbound_inv_override.view());
+    EXPECT_EQ(unbound_inv_resp.try_get_str(0, "error"_hk), "type_mismatch");
+    EXPECT_EQ(read_stored_i64(engine, "wire:1", "worm"_hk), 2000);
 }
 
 }  // namespace

@@ -1583,7 +1583,8 @@ dendron::ActiveValidationResult Engine::put_active(
     const size_t stripe = key_rmw_stripe(key, node_id, node_rmw_locks_.size());
     std::lock_guard<std::mutex> lock(node_rmw_locks_[stripe]);
 
-    auto type = explicit_type ? std::move(explicit_type) : resolve_active_type(key, payload);
+    auto bound_type = resolve_active_type(key);
+    auto type = explicit_type ? explicit_type : resolve_active_type(key, payload);
     if (!type) {
         return dendron::ActiveValidationResult{
             false,
@@ -1612,6 +1613,23 @@ dendron::ActiveValidationResult Engine::put_active(
                 };
             }
             lite3cpp::BufferView old_view(bv.data(), bv.size());
+            if (!bound_type) {
+                if (auto stored_type = active_types_.resolve_from_buffer(old_view)) {
+                    const bool name_diff = (type->name() != stored_type->name());
+                    const bool same_ver_fp_diff =
+                        (type->version() == stored_type->version() &&
+                         type->type_fingerprint() != stored_type->type_fingerprint());
+                    if (name_diff || same_ver_fp_diff) {
+                        return dendron::ActiveValidationResult{
+                            false,
+                            dendron::ErrorCode::TypeMismatch,
+                            {},
+                            "Cannot override existing ActiveType '" + stored_type->qualified_name() +
+                                "' with '" + type->qualified_name() + "'",
+                        };
+                    }
+                }
+            }
             lite3cpp::Buffer migrated_buf;
             lite3cpp::BufferView cur_old_view;
             auto mig_res = maybe_migrate_old_view(
@@ -1693,7 +1711,8 @@ dendron::ActiveValidationResult Engine::invoke_active_method(
 
         auto bv = existing_blob->view();
         lite3cpp::BufferView raw_view(bv.data(), bv.size());
-        auto type = explicit_type ? std::move(explicit_type) : resolve_active_type(key, raw_view);
+        auto bound_type = resolve_active_type(key);
+        auto type = explicit_type ? explicit_type : resolve_active_type(key, raw_view);
         if (!type) {
             out.clear();
             return dendron::ActiveValidationResult{
@@ -1702,6 +1721,24 @@ dendron::ActiveValidationResult Engine::invoke_active_method(
                 std::string(method_name),
                 "no ActiveType resolved for key",
             };
+        }
+        if (!bound_type && explicit_type) {
+            if (auto stored_type = active_types_.resolve_from_buffer(raw_view)) {
+                const bool name_diff = (type->name() != stored_type->name());
+                const bool same_ver_fp_diff =
+                    (type->version() == stored_type->version() &&
+                     type->type_fingerprint() != stored_type->type_fingerprint());
+                if (name_diff || same_ver_fp_diff) {
+                    out.clear();
+                    return dendron::ActiveValidationResult{
+                        false,
+                        dendron::ErrorCode::TypeMismatch,
+                        std::string(method_name),
+                        "Cannot override existing ActiveType '" + stored_type->qualified_name() +
+                            "' with '" + type->qualified_name() + "'",
+                    };
+                }
+            }
         }
 
         dendron::EvalFrame frame;
