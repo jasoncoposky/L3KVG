@@ -222,16 +222,40 @@ void CdcBus::emit_one(void* zmq_pub_socket, const GraphCdcEvent& ev, lite3cpp::B
 void CdcBus::publisher_loop(const std::string& endpoint,
                             std::function<void(bool, std::string)> on_bound) {
     zmq::context_t ctx(1);
-    zmq::socket_t pub(ctx, zmq::socket_type::pub);
+    bool connect_mode = false;
+    std::string target_ep = endpoint;
+    if (target_ep.starts_with("connect:")) {
+        connect_mode = true;
+        target_ep.erase(0, 8);
+    } else if (target_ep.starts_with(">")) {
+        connect_mode = true;
+        target_ep.erase(0, 1);
+    }
+    // Use XPUB in connect_mode (wire-identical to PUB for all SUB peers) so we can
+    // deterministically wait for the collector's subscription frame (~1ms) instead of
+    // blind sleeping against ZMQ slow-joiner.
+    zmq::socket_t pub(ctx, connect_mode ? zmq::socket_type::xpub : zmq::socket_type::pub);
     try {
         pub.set(zmq::sockopt::sndhwm, sndhwm_);
-        pub.set(zmq::sockopt::linger, 0);
-        pub.bind(endpoint);
-        std::string resolved = pub.get(zmq::sockopt::last_endpoint);
-        running_.store(true, std::memory_order_release);
-        on_bound(true, std::move(resolved));
+        pub.set(zmq::sockopt::linger, connect_mode ? 250 : 0);
+        if (connect_mode) {
+            pub.connect(target_ep);
+            zmq::pollitem_t item{pub.handle(), 0, ZMQ_POLLIN, 0};
+            if (zmq::poll(&item, 1, std::chrono::milliseconds(200)) > 0 && (item.revents & ZMQ_POLLIN)) {
+                zmq::message_t sub_frame;
+                (void)pub.recv(sub_frame, zmq::recv_flags::dontwait);
+            }
+            running_.store(true, std::memory_order_release);
+            on_bound(true, target_ep);
+        } else {
+            pub.bind(target_ep);
+            std::string resolved = pub.get(zmq::sockopt::last_endpoint);
+            running_.store(true, std::memory_order_release);
+            on_bound(true, std::move(resolved));
+        }
     } catch (const std::exception& e) {
-        std::cerr << "[MorpheKVG CdcBus] Failed to bind '" << endpoint << "': " << e.what() << "\n";
+        std::cerr << "[MorpheKVG CdcBus] Failed to " << (connect_mode ? "connect" : "bind")
+                  << " '" << endpoint << "': " << e.what() << "\n";
         on_bound(false, {});
         return;
     }

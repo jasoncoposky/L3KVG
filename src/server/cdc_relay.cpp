@@ -262,6 +262,7 @@ private:
 
 int main(int argc, char* argv[]) {
     std::vector<std::string> sub_endpoints;
+    std::vector<std::string> sub_bind_endpoints;
     std::vector<std::string> topic_filters;
     std::string http_host = "127.0.0.1";
     int http_port = 8090;
@@ -271,6 +272,8 @@ int main(int argc, char* argv[]) {
         std::string_view arg = argv[i];
         if (arg == "--sub" && i + 1 < argc) {
             sub_endpoints.emplace_back(argv[++i]);
+        } else if (arg == "--sub-bind" && i + 1 < argc) {
+            sub_bind_endpoints.emplace_back(argv[++i]);
         } else if (arg == "--topic" && i + 1 < argc) {
             topic_filters.emplace_back(argv[++i]);
         } else if (arg == "--host" && i + 1 < argc) {
@@ -280,13 +283,13 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--static" && i + 1 < argc) {
             static_dir = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Usage: morphe_cdc_relay --sub <zmq_endpoint> [--sub ...] "
+            std::cout << "Usage: morphe_cdc_relay [--sub <zmq_pub_ep>] [--sub-bind <zmq_bind_ep>] "
                          "[--topic <prefix>] [--host 127.0.0.1] [--port 8090] [--static <dir>]\n";
             return 0;
         }
     }
 
-    if (sub_endpoints.empty()) {
+    if (sub_endpoints.empty() && sub_bind_endpoints.empty()) {
         sub_endpoints.push_back("tcp://127.0.0.1:5558");
     }
     if (topic_filters.empty()) {
@@ -311,6 +314,15 @@ int main(int argc, char* argv[]) {
 
         for (const auto& f : topic_filters) {
             sub.set(zmq::sockopt::subscribe, f);
+        }
+        for (const auto& ep : sub_bind_endpoints) {
+            try {
+                sub.bind(ep);
+                std::cout << "[morphe_cdc_relay] ZMQ_SUB bound on "
+                          << sub.get(zmq::sockopt::last_endpoint) << std::endl;
+            } catch (const std::exception& e) {
+                std::cerr << "[morphe_cdc_relay] Failed to bind " << ep << ": " << e.what() << std::endl;
+            }
         }
         for (const auto& ep : sub_endpoints) {
             try {

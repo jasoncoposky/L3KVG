@@ -148,3 +148,37 @@ TEST(L3KVGCdcBusTest, PublishesNodesEdgesBatchAndPrefixFilters) {
     EXPECT_FALSE(engine.is_cdc_enabled());
     std::filesystem::remove_all(db_dir, ec);
 }
+
+TEST(L3KVGCdcBusTest, ConnectModePublishesToBoundCollectorSub) {
+    zmq::context_t ctx(1);
+    zmq::socket_t sub(ctx, zmq::socket_type::sub);
+    sub.set(zmq::sockopt::subscribe, "graph.");
+    sub.bind("tcp://127.0.0.1:0");
+    const std::string collector_ep = sub.get(zmq::sockopt::last_endpoint);
+
+    RecvGraphEvent got;
+    bool received = false;
+    std::thread collector([&]() {
+        received = recv_graph_event(sub, got, 2000);
+    });
+
+    {
+        CdcBus bus;
+        ASSERT_TRUE(bus.start("connect:" + collector_ep));
+        EXPECT_EQ(bus.bound_endpoint(), collector_ep);
+
+        GraphCdcEvent ev;
+        ev.op = GraphCdcOp::KV_PUT;
+        ev.hlc = HLCTimestamp{1700000000000ULL, 1, 9};
+        ev.key = "telos:z3:result:morphe_hash";
+        ev.payload = R"({"nodeId":"mod:morphe_hash","status":"verified","vcs_passed":14})";
+        bus.publish(std::move(ev));
+        bus.stop();
+        EXPECT_EQ(bus.published_count(), 1u);
+    }
+
+    collector.join();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(got.topic, "graph.kv.put.telos:z3:result:morphe_hash");
+    EXPECT_EQ(got.env.try_get_str(0, "op"_hk), "kv_put");
+}

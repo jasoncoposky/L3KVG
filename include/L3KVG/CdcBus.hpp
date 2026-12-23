@@ -62,8 +62,10 @@ public:
     CdcBus(const CdcBus&) = delete;
     CdcBus& operator=(const CdcBus&) = delete;
 
-    /// Binds a ZMQ_PUB socket on `endpoint` (e.g. "tcp://127.0.0.1:5558" or "tcp://127.0.0.1:0")
-    /// and starts the background publisher thread.
+    /// Starts the ZMQ_PUB publisher thread.
+    /// - Bind mode (default, e.g. "tcp://127.0.0.1:5558" or "tcp://127.0.0.1:0"): binds ZMQ_PUB.
+    /// - Connect mode (prefix "connect:" or ">", e.g. "connect:tcp://127.0.0.1:5559"): connects
+    ///   ZMQ_PUB to a bound ZMQ_SUB collector (ideal for transient CLI tools and multi-agent workers).
     bool start(const std::string& endpoint);
 
     /// Gracefully drains pending events and stops the publisher thread.
