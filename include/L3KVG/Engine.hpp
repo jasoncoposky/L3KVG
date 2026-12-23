@@ -26,6 +26,7 @@
 #include "L3KVG/ShardPushdown.hpp"
 #include "L3KVG/AdjacencyStore.hpp"
 #include "L3KVG/BinaryEdgeWAL.hpp"
+#include "L3KVG/CdcBus.hpp"
 #include "L3KVG/PropertyIndex.hpp"
 #include "engine/credential_manager.hpp"
 
@@ -101,6 +102,14 @@ public:
   // Mechanical Sympathy & HPC APIs
   SREMetrics &get_metrics() { return metrics_; }
   const Settings& get_settings() const { return settings_; }
+
+  // ZeroMQ PUB Change-Data-Capture (CDC) Event Bus
+  bool enable_cdc(const std::string& endpoint, size_t max_queue_size = 65536, int sndhwm = 10000);
+  void disable_cdc();
+  CdcBus* cdc_bus() const noexcept { return cdc_bus_.get(); }
+  [[nodiscard]] bool is_cdc_enabled() const noexcept {
+    return cdc_enabled_.load(std::memory_order_relaxed);
+  }
 
   // Pointer Swizzling Registry
   void swizzle_node(uint64_t id, std::shared_ptr<Node> ptr);
@@ -269,6 +278,9 @@ private:
   mutable std::shared_mutex active_prefix_mu_;
   std::vector<std::pair<std::string, std::shared_ptr<const dendron::ActiveType>>> active_prefixes_;
   std::atomic<bool> has_active_prefixes_{false};
+
+  std::unique_ptr<CdcBus> cdc_bus_;
+  std::atomic<bool> cdc_enabled_{false};
 };
 
 } // namespace l3kvg

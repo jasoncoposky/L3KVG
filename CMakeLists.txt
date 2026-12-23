@@ -36,6 +36,7 @@ add_library(l3kvg_engine STATIC
     src/AdjacencyStore.cpp
     src/SIMDFilter.cpp
     src/BinaryEdgeWAL.cpp
+    src/CdcBus.cpp
     src/PropertyIndex.cpp
     src/ShardPushdown.cpp
     src/SynthBridge.cpp
@@ -118,6 +119,10 @@ target_link_libraries(test_l3kvg PRIVATE l3kvg_engine gtest_main Threads::Thread
 
 add_executable(test_property_index tests/test_property_index.cpp)
 target_link_libraries(test_property_index PRIVATE l3kvg_engine gtest_main Threads::Threads)
+
+add_executable(test_l3kvg_cdc_bus tests/test_cdc_bus.cpp)
+target_link_libraries(test_l3kvg_cdc_bus PRIVATE l3kvg_engine gtest_main Threads::Threads)
+add_test(NAME test_l3kvg_cdc_bus COMMAND test_l3kvg_cdc_bus)
 add_test(NAME test_property_index COMMAND test_property_index)
 
 add_executable(test_fluent_api tests/test_fluent_api.cpp)
@@ -256,6 +261,12 @@ add_executable(l3kvg_server src/server/main.cpp)
 target_link_libraries(l3kvg_server PRIVATE l3kvg_engine Threads::Threads $<$<BOOL:${WIN32}>:ws2_32> $<$<BOOL:${WIN32}>:wsock32> $<$<BOOL:${WIN32}>:crypt32>)
 if(NOT MSVC)
     target_compile_options(l3kvg_server PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
+endif()
+
+add_executable(morphe_cdc_relay src/server/cdc_relay.cpp)
+target_link_libraries(morphe_cdc_relay PRIVATE l3kvg_engine Threads::Threads $<$<BOOL:${WIN32}>:ws2_32> $<$<BOOL:${WIN32}>:wsock32> $<$<BOOL:${WIN32}>:crypt32>)
+if(NOT MSVC)
+    target_compile_options(morphe_cdc_relay PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:-O3>)
 endif()
 
 add_executable(dbg_server src/server/dbg_server.cpp)

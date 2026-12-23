@@ -27,6 +27,9 @@ struct Settings {
   double default_min_weight = -999999.0;
   bool fallback_to_full_scan_on_index_miss = false;
   std::vector<std::string> cluster_endpoints;
+  std::string cdc_pub_endpoint;
+  size_t cdc_max_queue_size = 65536;
+  int cdc_sndhwm = 10000;
 };
 
 } // namespace l3kvg

@@ -37,6 +37,7 @@ struct Config {
     uint32_t http_port{8080};
     uint32_t num_workers{4};
     std::string auth_secret;
+    std::string cdc_pub_endpoint;
     std::string local_cluster_name;
     uint16_t local_cluster_id{0};
     struct Federation {
@@ -102,6 +103,7 @@ Config load_config(const std::string &path) {
     if (auto v = buf.try_get_i64(0, "http_port"_hk)) cfg.http_port = static_cast<uint32_t>(*v);
     if (auto v = buf.try_get_i64(0, "num_workers"_hk)) cfg.num_workers = static_cast<uint32_t>(*v);
     if (auto v = buf.try_get_str(0, "auth_secret"_hk)) cfg.auth_secret.assign(v->data(), v->size());
+    if (auto v = buf.try_get_str(0, "cdc_pub_endpoint"_hk)) cfg.cdc_pub_endpoint.assign(v->data(), v->size());
     if (auto v = buf.try_get_str(0, "local_cluster_name"_hk)) cfg.local_cluster_name.assign(v->data(), v->size());
     if (auto v = buf.try_get_i64(0, "local_cluster_id"_hk)) cfg.local_cluster_id = static_cast<uint16_t>(*v);
 
@@ -883,6 +885,7 @@ int main(int argc, char *argv[]) {
 
     l3kvg::Settings settings;
     settings.node_id = cfg.node_id;
+    settings.cdc_pub_endpoint = cfg.cdc_pub_endpoint;
 
     const size_t pool_size = std::max<size_t>(4, static_cast<size_t>(cfg.num_workers));
     auto engine = std::make_unique<l3kvg::Engine>(cfg.db_path, cfg.node_id, nullptr, pool_size, settings);

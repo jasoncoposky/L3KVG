@@ -369,9 +369,15 @@ Engine::Engine(const std::string &db_path, uint32_t node_id, std::shared_ptr<lit
       !store_->get_prefix_keys_all_shards("e:", "", 1).empty()) {
       has_legacy_kv_edges_.store(true, std::memory_order_relaxed);
   }
+
+  if (!settings_.cdc_pub_endpoint.empty()) {
+      enable_cdc(settings_.cdc_pub_endpoint, settings_.cdc_max_queue_size, settings_.cdc_sndhwm);
+  }
 }
 
 Engine::~Engine() {
+  disable_cdc();
+
   if (edge_wal_) {
       edge_wal_->flush();
       edge_wal_->close();
@@ -398,6 +404,22 @@ void Engine::set_remote_client(std::unique_ptr<RemoteL3KVClient> client) {
       this->broadcast_replication(key, payload, this->resolver_.get_local_cluster_id());
   };
   edge_coordinator_ = std::make_unique<EdgeCoordinator>(store_.get(), resolver_, *remote_client_, settings_.node_id, pool_, settings_, replication_cb);
+}
+
+bool Engine::enable_cdc(const std::string& endpoint, size_t max_queue_size, int sndhwm) {
+  if (!cdc_bus_) {
+      cdc_bus_ = std::make_unique<CdcBus>(max_queue_size, sndhwm);
+  }
+  const bool ok = cdc_bus_->start(endpoint);
+  cdc_enabled_.store(ok, std::memory_order_release);
+  return ok;
+}
+
+void Engine::disable_cdc() {
+  cdc_enabled_.store(false, std::memory_order_release);
+  if (cdc_bus_) {
+      cdc_bus_->stop();
+  }
 }
 
 size_t Engine::get_cache_shard(uint64_t id) {
@@ -678,16 +700,39 @@ void Engine::put_node(uint64_t id, std::string payload) {
               store_->put(key, binary_payload);
           }
           broadcast_replication(key, binary_payload, resolver_.get_local_cluster_id());
+          if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+              GraphCdcEvent ev;
+              ev.op = GraphCdcOp::NODE_PUT;
+              ev.hlc = ts;
+              ev.node_id = id;
+              ev.key = key;
+              ev.payload = binary_payload;
+              cdc_bus_->publish(std::move(ev));
+          }
           invalidate_node_cache(id);
           return;
       }
   }
 
   broadcast_replication(key, binary_payload, resolver_.get_local_cluster_id());
-  
+
+  const bool want_cdc = cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_ != nullptr;
+  GraphCdcEvent cdc_ev;
+  if (want_cdc) [[unlikely]] {
+      cdc_ev.op = GraphCdcOp::NODE_PUT;
+      cdc_ev.hlc = ts;
+      cdc_ev.node_id = id;
+      cdc_ev.key = key;
+      cdc_ev.payload = binary_payload;
+  }
+
   {
       std::lock_guard<std::mutex> rmw_lock(node_rmw_locks_[id % node_rmw_locks_.size()]);
       store_->put(std::move(key), std::move(binary_payload));
+  }
+
+  if (want_cdc) [[unlikely]] {
+      cdc_bus_->publish(std::move(cdc_ev));
   }
 
   invalidate_node_cache(id);
@@ -821,6 +866,14 @@ void Engine::put_system_key(const std::string& key, const std::string& payload, 
     }
     
     store_->put(key, payload);
+    if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+        GraphCdcEvent ev;
+        ev.op = GraphCdcOp::KV_PUT;
+        ev.hlc = hlc_.now();
+        ev.key = key;
+        ev.payload = payload;
+        cdc_bus_->publish(std::move(ev));
+    }
 }
 
 void Engine::del_node(uint64_t id) {
@@ -874,6 +927,25 @@ void Engine::del_node(uint64_t id) {
     if (rec.dst_id != id) invalidate_node_cache(rec.dst_id);
   }
 
+  if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+    for (const auto& rec : removed) {
+      GraphCdcEvent eev;
+      eev.op = GraphCdcOp::EDGE_DEL;
+      eev.hlc = hlc_ts;
+      eev.src_id = rec.src_id;
+      eev.dst_id = rec.dst_id;
+      eev.label = std::string(label_registry_.get_label(rec.label_id));
+      eev.weight = static_cast<double>(rec.weight);
+      cdc_bus_->publish(std::move(eev));
+    }
+    GraphCdcEvent nev;
+    nev.op = GraphCdcOp::NODE_DEL;
+    nev.hlc = hlc_ts;
+    nev.node_id = id;
+    nev.key = key;
+    cdc_bus_->publish(std::move(nev));
+  }
+
   invalidate_node_cache(id);
 }
 
@@ -924,6 +996,20 @@ void Engine::add_edge(uint64_t src_id, std::string_view label,
       edge_coordinator_->atomic_put_edge(src_id, std::string(label), weight, dst_id, std::string(payload)).get();
   }
   
+  if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+      GraphCdcEvent ev;
+      ev.op = GraphCdcOp::EDGE_PUT;
+      ev.hlc = hlc_ts;
+      ev.src_id = src_id;
+      ev.dst_id = dst_id;
+      ev.label.assign(label.data(), label.size());
+      ev.weight = weight;
+      if (has_props) {
+          ev.payload.assign(payload.data(), payload.size());
+      }
+      cdc_bus_->publish(std::move(ev));
+  }
+
   // Cache Invalidation
   if (has_cached_nodes_.load(std::memory_order_relaxed)) {
       invalidate_node_cache(src_id);
@@ -959,6 +1045,17 @@ void Engine::del_edge(uint64_t src_id, std::string_view label,
       !resolver_.is_local(dst_id) ||
       resolver_.has_remote_clusters()) {
       edge_coordinator_->atomic_del_edge(src_id, std::string(label), weight, dst_id).get();
+  }
+
+  if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+      GraphCdcEvent ev;
+      ev.op = GraphCdcOp::EDGE_DEL;
+      ev.hlc = hlc_ts;
+      ev.src_id = src_id;
+      ev.dst_id = dst_id;
+      ev.label.assign(label.data(), label.size());
+      ev.weight = static_cast<double>(removed_weight);
+      cdc_bus_->publish(std::move(ev));
   }
 
   // Cache Invalidation
@@ -1417,6 +1514,69 @@ bool Engine::apply_batch(const lite3cpp::Buffer& buffer, uint32_t principal_id) 
         for (uint64_t nid : nodes_to_invalidate) {
             invalidate_node_cache(nid);
         }
+
+        if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+            for (const MutationItem& item : items) {
+                GraphCdcEvent ev;
+                ev.hlc = edge_hlc;
+                switch (item.op) {
+                    case MutationOp::PutNode:
+                        ev.op = GraphCdcOp::NODE_PUT;
+                        ev.node_id = item.src;
+                        ev.key = std::string(KeyBuilder::node_key(item.src));
+                        ev.payload.assign(item.value.data(), item.value.size());
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    case MutationOp::IncNodeInt: {
+                        ev.op = GraphCdcOp::NODE_PUT;
+                        ev.node_id = item.src;
+                        ev.key = std::string(KeyBuilder::node_key(item.src));
+                        if (auto nit = kv.index.find(ev.key); nit != kv.index.end()) {
+                            ev.payload = kv.entries[nit->second].value;
+                        }
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    }
+                    case MutationOp::DelNode:
+                        ev.op = GraphCdcOp::NODE_DEL;
+                        ev.node_id = item.src;
+                        ev.key = std::string(KeyBuilder::node_key(item.src));
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    case MutationOp::AddEdge:
+                        ev.op = GraphCdcOp::EDGE_PUT;
+                        ev.src_id = item.src;
+                        ev.dst_id = item.dst;
+                        ev.label.assign(item.label.data(), item.label.size());
+                        ev.weight = item.weight;
+                        if (!item.value.empty() && item.value != "{}") {
+                            ev.payload.assign(item.value.data(), item.value.size());
+                        }
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    case MutationOp::DelEdge:
+                        ev.op = GraphCdcOp::EDGE_DEL;
+                        ev.src_id = item.src;
+                        ev.dst_id = item.dst;
+                        ev.label.assign(item.label.data(), item.label.size());
+                        ev.weight = item.weight;
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    case MutationOp::PutRaw:
+                    case MutationOp::CasRaw:
+                        ev.op = GraphCdcOp::KV_PUT;
+                        ev.key.assign(item.key.data(), item.key.size());
+                        ev.payload.assign(item.value.data(), item.value.size());
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                    case MutationOp::DelRaw:
+                        ev.op = GraphCdcOp::KV_DEL;
+                        ev.key.assign(item.key.data(), item.key.size());
+                        cdc_bus_->publish(std::move(ev));
+                        break;
+                }
+            }
+        }
         return true;
     } catch (const std::exception&) {
         return false;
@@ -1519,6 +1679,19 @@ dendron::Result<void> Engine::transform_blob_impl(
 
     if (node_id.has_value()) {
         invalidate_node_cache(*node_id);
+    }
+    if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+        GraphCdcEvent ev;
+        ev.hlc = hlc_.now();
+        ev.key.assign(key.data(), key.size());
+        ev.payload.assign(reinterpret_cast<const char*>(out.data()), out.size());
+        if (node_id.has_value()) {
+            ev.op = GraphCdcOp::NODE_PUT;
+            ev.node_id = *node_id;
+        } else {
+            ev.op = GraphCdcOp::KV_PUT;
+        }
+        cdc_bus_->publish(std::move(ev));
     }
     return dendron::Result<void>::success();
 }
@@ -1865,6 +2038,19 @@ dendron::ActiveValidationResult Engine::put_active(
     if (node_id.has_value()) {
         invalidate_node_cache(*node_id);
     }
+    if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+        GraphCdcEvent ev;
+        ev.hlc = hlc_.now();
+        ev.key.assign(key.data(), key.size());
+        ev.payload.assign(reinterpret_cast<const char*>(payload.data()), payload.size());
+        if (node_id.has_value()) {
+            ev.op = GraphCdcOp::NODE_PUT;
+            ev.node_id = *node_id;
+        } else {
+            ev.op = GraphCdcOp::KV_PUT;
+        }
+        cdc_bus_->publish(std::move(ev));
+    }
     return dendron::ActiveValidationResult{true, dendron::ErrorCode::Ok, {}, {}};
 }
 
@@ -1970,6 +2156,19 @@ dendron::ActiveValidationResult Engine::invoke_active_method(
 
         if (node_id.has_value()) {
             invalidate_node_cache(*node_id);
+        }
+        if (cdc_enabled_.load(std::memory_order_relaxed) && cdc_bus_) [[unlikely]] {
+            GraphCdcEvent ev;
+            ev.hlc = hlc_.now();
+            ev.key.assign(key.data(), key.size());
+            ev.payload.assign(reinterpret_cast<const char*>(out.data()), out.size());
+            if (node_id.has_value()) {
+                ev.op = GraphCdcOp::NODE_PUT;
+                ev.node_id = *node_id;
+            } else {
+                ev.op = GraphCdcOp::KV_PUT;
+            }
+            cdc_bus_->publish(std::move(ev));
         }
         return mr;
     } catch (const std::exception& e) {
