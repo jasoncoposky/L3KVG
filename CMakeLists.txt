@@ -40,6 +40,8 @@ add_library(l3kvg_engine STATIC
     src/ShardPushdown.cpp
     src/SynthBridge.cpp
 )
+add_library(morphekvg_engine ALIAS l3kvg_engine)
+add_library(morphekvg::engine ALIAS l3kvg_engine)
 
 include(CheckCXXCompilerFlag)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
